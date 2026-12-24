@@ -3,18 +3,17 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
 use ureq::Agent;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::address::Address;
 use crate::home::Home;
 use crate::unpack::{Unpacked, unpack};
+use crate::web;
 
 const MOST_ZIP: u64 = 2_000_000_000;
 
@@ -88,17 +87,7 @@ impl Default for GitHub {
 
 impl GitHub {
     fn at(api: &str, zips: &str, https_only: bool) -> Self {
-        let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .https_only(https_only)
-            .user_agent("bombers-link")
-            .timeout_connect(Some(Duration::from_secs(20)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .timeout_per_read(Some(Duration::from_secs(60)))
-            .build()
-            .new_agent();
-        Self { agent, api: api.into(), zips: zips.into() }
+        Self { agent: web::agent(https_only), api: api.into(), zips: zips.into() }
     }
 
     pub fn find(&self, address: &Address) -> Result<Version> {
@@ -181,45 +170,24 @@ fn explain(error: ureq::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
+    use std::io::{Cursor, Write};
 
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
     use super::*;
     use crate::address;
+    use crate::web::tests::pretend;
 
     const SHA: &str = "73b57b6b2305146b5a9f94ec9786ea701749c356";
 
     // A GitHub of our own on this PC, with one repo whose only branches are `main` and `new/look`.
-    fn pretend() -> GitHub {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut asked = Vec::new();
-                let mut piece = [0; 1024];
-                while !asked.windows(4).any(|four| four == b"\r\n\r\n") {
-                    let read = stream.read(&mut piece).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    asked.extend_from_slice(&piece[..read]);
-                }
-                let asked = String::from_utf8(asked).unwrap();
-                let (code, body) = answer(asked.split(' ').nth(1).unwrap_or_default());
-                let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(&body).unwrap();
-            }
-        });
+    fn github() -> GitHub {
+        let address = pretend(answer);
         GitHub::at(&address, &address, false)
     }
 
-    fn answer(path: &str) -> (u16, Vec<u8>) {
+    fn answer(path: &str, _: &str) -> (u16, Vec<u8>) {
         let repo = r#"{"name":"Art","owner":{"login":"Me"},"description":" ","archived":true,"default_branch":"main"}"#;
         let commits = format!(r#"[{{"sha":"{SHA}","commit":{{"committer":{{"date":"2025-10-15T15:52:07Z"}}}}}}]"#);
         match path {
@@ -239,13 +207,13 @@ mod tests {
     }
 
     fn find(link: &str) -> Result<Version> {
-        pretend().find(&address::read(link).unwrap())
+        github().find(&address::read(link).unwrap())
     }
 
     #[test]
     fn a_repo_is_got_at_one_version_and_tidied_away() {
         let folder = tempfile::tempdir().unwrap();
-        let github = pretend();
+        let github = github();
         let version = github.find(&address::read("me/art").unwrap()).unwrap();
         assert_eq!((version.owner.as_str(), version.name.as_str(), version.about.clone()), ("Me", "Art", None));
         assert_eq!((version.commit.as_str(), version.day.as_str(), version.archived), (SHA, "2025-10-15", true));

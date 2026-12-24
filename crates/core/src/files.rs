@@ -1,6 +1,7 @@
 // The files of one project, by name, and reading them. Reading is all that is ever done with them.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -39,25 +40,31 @@ const NOT_RUN: [&str; 24] = [
 const CODE: [&str; 15] =
     ["js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "astro", "html", "htm", "css", "scss", "py", "rs"];
 
+const SCRIPTS: [&str; 6] = ["sh", "ps1", "psm1", "bat", "cmd", "vbs"];
+
 const MOST_TO_READ: u64 = 64_000_000;
 
 pub struct Files {
     root: PathBuf,
     // From the root, with `/` between the steps, in order.
     names: Vec<String>,
+    // Folders that were there and weren't gone into.
+    skipped: Vec<String>,
 }
 
 impl Files {
     pub fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize().with_context(|| format!("{} isn't there", root.display()))?;
-        let mut names = Vec::new();
+        let (mut names, mut skipped) = (Vec::new(), Vec::new());
         let mut left = vec![(root.clone(), String::new())];
         while let Some((folder, before)) = left.pop() {
             for entry in fs::read_dir(folder)? {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else { continue };
                 let kind = entry.file_type()?;
-                if kind.is_dir() && !NOT_THEIRS.contains(&name.as_str()) {
+                if kind.is_dir() && NOT_THEIRS.contains(&name.as_str()) {
+                    skipped.push(format!("{before}{name}"));
+                } else if kind.is_dir() {
                     left.push((entry.path(), format!("{before}{name}/")));
                 } else if kind.is_file() {
                     names.push(format!("{before}{name}"));
@@ -65,11 +72,16 @@ impl Files {
             }
         }
         names.sort();
-        Ok(Self { root, names })
+        skipped.sort();
+        Ok(Self { root, names, skipped })
     }
 
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -85,9 +97,29 @@ impl Files {
         if !self.has(name) {
             return None;
         }
-        let path = name.split('/').fold(self.root.clone(), |path, step| path.join(step));
+        let path = self.path(name);
         let small = fs::metadata(&path).is_ok_and(|about| about.len() <= MOST_TO_READ);
         small.then(|| fs::read(&path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())).flatten()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        name.split('/').fold(self.root.clone(), |path, step| path.join(step))
+    }
+
+    // Enough of a file to tell what kind it really is.
+    pub fn start_of(&self, name: &str) -> Vec<u8> {
+        let mut start = Vec::new();
+        let read = fs::File::open(self.path(name)).and_then(|file| file.take(4096).read_to_end(&mut start));
+        read.map(|_| start).unwrap_or_default()
+    }
+
+    // Everything that is code or a script, whether or not it is part of what runs.
+    pub fn all_code(&self) -> impl Iterator<Item = &str> {
+        let is_code = |name: &&String| {
+            let kind = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+            CODE.contains(&kind.as_str()) || SCRIPTS.contains(&kind.as_str())
+        };
+        self.names.iter().filter(is_code).map(String::as_str)
     }
 
     // The code of what runs, leaving out tests, docs, and the settings of the tools that build it.

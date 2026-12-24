@@ -1,11 +1,15 @@
-// Looks at a folder already on this PC, for trying a change without downloading anything.
-// cargo run --example folder -- <folder>
+// Looks at a folder that is already on this PC and checks it, for trying Link without getting anything.
 
+use std::env;
 use std::path::Path;
 
+use link::check::check;
+use link::known::KnownList;
+
 fn main() -> anyhow::Result<()> {
-    for folder in std::env::args().skip(1) {
-        println!("{folder}\n{}", link::look::look(Path::new(&folder), "")?);
+    for folder in env::args().skip(1) {
+        let (look, check) = check(Path::new(&folder), "", &KnownList::default())?;
+        println!("{folder}\n{look}\n{check}");
     }
     Ok(())
 }

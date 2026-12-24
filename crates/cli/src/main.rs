@@ -1,8 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use link::address;
-use link::get::GitHub;
+use link::check::check;
+use link::get::{GitHub, Got};
 use link::home::Home;
+use link::known::KnownList;
 use link::look::look;
 
 /// Turns a GitHub repo into an app that opens in Bombers
@@ -20,18 +22,34 @@ enum Command {
         /// A GitHub link, or owner/name
         link: String,
     },
+    /// The same, and look for anything harmful in it
+    Check {
+        /// A GitHub link, or owner/name
+        link: String,
+    },
 }
 
 fn main() -> Result<()> {
     match Args::parse().command {
         Command::Look { link } => {
-            let github = GitHub::default();
-            let version = github.find(&address::read(&link)?)?;
-            println!("Getting {}/{} to read its files...\n", version.owner, version.name);
-            let got = github.get(version, &Home::find()?)?;
+            let got = get(&link)?;
             println!("{got}\n{}", look(&got.files(), &got.version.folder)?);
-            println!("Only its files were read. Nothing in it has run, and it hasn't been checked for anything harmful yet.");
+            println!("Only its files were read. Nothing in it has run, and it hasn't been checked for anything harmful.");
+        }
+        Command::Check { link } => {
+            let got = get(&link)?;
+            println!("{got}\nLooking up its packages and scanning its files...\n");
+            let (look, check) = check(&got.files(), &got.version.folder, &KnownList::default())?;
+            println!("{look}\n{check}");
+            println!("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.");
         }
     }
     Ok(())
+}
+
+fn get(link: &str) -> Result<Got> {
+    let github = GitHub::default();
+    let version = github.find(&address::read(link)?)?;
+    println!("Getting {}/{} to read its files...\n", version.owner, version.name);
+    github.get(version, &Home::find()?)
 }

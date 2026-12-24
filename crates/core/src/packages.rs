@@ -7,6 +7,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::files::{Files, join};
+use crate::lists;
 
 #[derive(Debug, Default)]
 pub struct Packages {
@@ -98,107 +99,16 @@ pub struct Count {
     pub exact: bool,
 }
 
-const LISTS: [(&str, &str); 10] = [
-    ("package-lock.json", "npm"),
-    ("npm-shrinkwrap.json", "npm"),
-    ("pnpm-lock.yaml", "pnpm"),
-    ("yarn.lock", "yarn"),
-    ("bun.lock", "bun"),
-    ("bun.lockb", "bun"),
-    ("uv.lock", "uv"),
-    ("poetry.lock", "poetry"),
-    ("pdm.lock", "pdm"),
-    ("Cargo.lock", "cargo"),
-];
-
-// The exact list can be further up, when one repo holds several projects.
 pub fn count(files: &Files, folder: &str, tools: &[&str]) -> Option<Count> {
-    let mut at = Some(folder);
-    while let Some(folder) = at {
-        for (list, tool) in LISTS.iter().filter(|(_, tool)| tools.contains(tool)) {
-            if let Some(text) = files.read(&join(folder, list)) {
-                let packages = listed(list, &text);
-                return Some(Count { tool, packages: packages.unwrap_or_default(), exact: packages.is_some() });
-            }
-        }
-        at = (!folder.is_empty()).then(|| folder.rsplit_once('/').map_or("", |(above, _)| above));
-    }
-    None
-}
-
-fn listed(list: &str, text: &str) -> Option<usize> {
-    let lines = |start: &str| text.lines().filter(|line| line.starts_with(start)).count();
-    match list {
-        "package-lock.json" | "npm-shrinkwrap.json" => {
-            let lock = json(text)?;
-            match lock["packages"].as_object() {
-                Some(all) => Some(all.iter().filter(|(place, about)| !place.is_empty() && about["link"] != true).count()),
-                None => Some(nested(&lock)),
-            }
-        }
-        // The first way of writing it, and the one since yarn 2, which also lists the project's own.
-        "yarn.lock" => Some(lines("  resolved ") + lines("  resolution:") - own(text)),
-        "pnpm-lock.yaml" => {
-            let after = text.split_once("\npackages:")?.1;
-            Some(
-                after
-                    .lines()
-                    .skip(1)
-                    .take_while(|line| line.is_empty() || line.starts_with(' '))
-                    .filter(|line| line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':'))
-                    .count(),
-            )
-        }
-        "bun.lock" => Some(text.split_once("\"packages\": {")?.1.lines().filter(|line| line.starts_with("    \"")).count()),
-        "bun.lockb" => None,
-        "Cargo.lock" => Some(lines("source = ")),
-        _ => Some(lines("[[package]]")),
-    }
-}
-
-fn own(yarn: &str) -> usize {
-    yarn.lines().filter(|line| line.starts_with("  resolution:") && line.contains("@workspace:")).count()
-}
-
-fn nested(lock: &Value) -> usize {
-    lock["dependencies"].as_object().map_or(0, |list| list.values().map(|one| 1 + nested(one)).sum())
+    let found = lists::find(files, folder, tools)?;
+    let packages = found.packages.as_ref().map(Vec::len);
+    Some(Count { tool: found.tool, packages: packages.unwrap_or_default(), exact: packages.is_some() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::files::tests::project;
-
-    #[test]
-    fn every_kind_of_exact_list_is_counted() {
-        let lists = [
-            (
-                "package-lock.json",
-                r#"{"packages":{"":{},"node_modules/a":{},"node_modules/b":{},"node_modules/mine":{"link":true}}}"#,
-            ),
-            ("npm-shrinkwrap.json", r#"{"dependencies":{"a":{"dependencies":{"b":{}}}}}"#),
-            ("yarn.lock", "a@^1:\n  version \"1\"\n  resolved \"x\"\n\nb@^1:\n  resolved \"y\"\n"),
-            (
-                "pnpm-lock.yaml",
-                "lockfileVersion: '9'\n\npackages:\n\n  a@1:\n    resolution: {x: y}\n    engines:\n\n  b@1:\n    x: y\n\nsnapshots:\n\n  a@1: {}\n",
-            ),
-            ("bun.lock", "{\n  \"packages\": {\n    \"a\": [\"a@1\"],\n\n    \"b\": [\"b@1\"],\n  }\n}\n"),
-            ("uv.lock", "[[package]]\nname = \"a\"\n\n[[package]]\nname = \"b\"\n"),
-            ("Cargo.lock", "[[package]]\nname = \"mine\"\n\n[[package]]\nsource = \"x\"\n\n[[package]]\nsource = \"x\"\n"),
-        ];
-        for (name, text) in lists {
-            assert_eq!(listed(name, text), Some(2), "{name}");
-        }
-        let berry = "\"a@npm:1\":\n  resolution: \"a@npm:1\"\n\n\"me@workspace:.\":\n  resolution: \"me@workspace:.\"\n";
-        assert_eq!(listed("yarn.lock", berry), Some(1));
-    }
-
-    #[test]
-    fn the_list_can_be_further_up() {
-        let (_folder, files) = project(&[("yarn.lock", "  resolved x\n"), ("apps/web/package.json", "{}")]);
-        assert_eq!(count(&files, "apps/web", &["npm", "yarn"]), Some(Count { tool: "yarn", packages: 1, exact: true }));
-        assert_eq!(count(&files, "apps/web", &["cargo"]), None);
-    }
 
     #[test]
     fn python_lists_are_read_from_wherever_they_are() {

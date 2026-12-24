@@ -2,9 +2,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
-
-use crate::code::{Code, Seen, note};
+use crate::code::{Code, Seen, Sign, seen};
 use crate::kind::Kind;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,55 +19,29 @@ const JS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "
 const PY: &[&str] = &["py"];
 const RS: &[&str] = &["rs"];
 
-struct Sign {
-    place: Place,
-    kinds: &'static [&'static str],
-    words: Regex,
-}
-
-static SIGNS: LazyLock<Vec<Sign>> = LazyLock::new(|| {
-    let sign = |place, kinds, words| Sign { place, kinds, words: Regex::new(words).unwrap() };
+static SIGNS: LazyLock<Vec<Sign<Place>>> = LazyLock::new(|| {
     vec![
-        sign(Place::LocalStorage, JS, r"\blocalStorage\b|redux-persist|createJSONStorage|atomWithStorage|\buseLocalStorage"),
-        sign(Place::BrowserDatabase, JS, r#"\bindexedDB\b|["'](?:dexie|idb|idb-keyval|localforage|pouchdb|rxdb)["']"#),
-        sign(Place::BrowserFiles, JS, r"storage\.getDirectory\("),
-        sign(Place::Cookies, JS, r#"document\.cookie\s*=|["'](?:js-cookie|universal-cookie|react-cookie)["']"#),
-        sign(Place::Sqlite, JS, r#"["'](?:better-sqlite3|node:sqlite|bun:sqlite|sqlite3?|sql\.js)["']"#),
-        sign(Place::Sqlite, PY, r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite)\b|sqlite://"),
-        sign(Place::Sqlite, RS, r"\brusqlite::|sqlite://"),
-        sign(
+        Sign::new(Place::LocalStorage, JS, r"\blocalStorage\b|redux-persist|createJSONStorage|atomWithStorage|\buseLocalStorage"),
+        Sign::new(Place::BrowserDatabase, JS, r#"\bindexedDB\b|["'](?:dexie|idb|idb-keyval|localforage|pouchdb|rxdb)["']"#),
+        Sign::new(Place::BrowserFiles, JS, r"storage\.getDirectory\("),
+        Sign::new(Place::Cookies, JS, r#"document\.cookie\s*=|["'](?:js-cookie|universal-cookie|react-cookie)["']"#),
+        Sign::new(Place::Sqlite, JS, r#"["'](?:better-sqlite3|node:sqlite|bun:sqlite|sqlite3?|sql\.js)["']"#),
+        Sign::new(Place::Sqlite, PY, r"^\s*(?:import|from)\s+(?:sqlite3|aiosqlite)\b|sqlite://"),
+        Sign::new(Place::Sqlite, RS, r"\brusqlite::|sqlite://"),
+        Sign::new(
             Place::Files,
             JS,
             r#"\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|outputJson)\(|["'](?:lowdb|electron-store)["']"#,
         ),
-        sign(Place::Files, PY, r#"\bopen\([^)]*,\s*(?:mode\s*=\s*)?["'][wax]|\.write_(?:text|bytes)\(|\bjson\.dump\("#),
-        sign(Place::Files, RS, r"\bfs::write\(|\bFile::create"),
+        Sign::new(Place::Files, PY, r#"\bopen\([^)]*,\s*(?:mode\s*=\s*)?["'][wax]|\.write_(?:text|bytes)\(|\bjson\.dump\("#),
+        Sign::new(Place::Files, RS, r"\bfs::write\(|\bFile::create"),
     ]
 });
 
 pub fn find(code: &Code, kind: Kind) -> Vec<(Place, Seen)> {
     // A page can't write to the PC, so code in it that would is part of how it is built.
     let is_page = matches!(kind, Kind::Page | Kind::Game);
-    let mut found: Vec<Option<Seen>> = vec![None; SIGNS.len()];
-    for line in code.lines() {
-        for (sign, seen) in SIGNS.iter().zip(&mut found) {
-            if !(is_page && matches!(sign.place, Place::Files | Place::Sqlite))
-                && line.is(sign.kinds)
-                && sign.words.is_match(line.line)
-            {
-                note(seen, &line);
-            }
-        }
-    }
-    let mut places: Vec<(Place, Seen)> = Vec::new();
-    for (sign, seen) in SIGNS.iter().zip(found) {
-        let Some(seen) = seen else { continue };
-        match places.iter_mut().find(|(place, _)| *place == sign.place) {
-            Some((_, known)) => known.more += seen.more + 1,
-            None => places.push((sign.place, seen)),
-        }
-    }
-    places
+    seen(&SIGNS, code.lines(), |place, _| !(is_page && matches!(place, Place::Files | Place::Sqlite)))
 }
 
 #[cfg(test)]

@@ -78,17 +78,17 @@ fn place(place: Place) -> &'static str {
     }
 }
 
-fn seen(seen: &Seen) -> String {
+pub fn seen(seen: &Seen) -> String {
     let more = if seen.more > 0 { format!(", and {} more", number(seen.more)) } else { String::new() };
     format!("({}:{}{more})", plain(&seen.file), seen.line)
 }
 
-struct Rows<'a, 'b> {
-    out: &'a mut Formatter<'b>,
+pub struct Rows<'a, 'b> {
+    pub out: &'a mut Formatter<'b>,
 }
 
 impl Rows<'_, '_> {
-    fn row(&mut self, name: &str, lines: &[String]) -> fmt::Result {
+    pub fn row(&mut self, name: &str, lines: &[String]) -> fmt::Result {
         for (at, line) in lines.iter().enumerate() {
             writeln!(self.out, "  {:<12}{line}", if at == 0 { name } else { "" })?;
         }
@@ -118,7 +118,7 @@ fn needs(needs: &Needs) -> Vec<String> {
     lines
 }
 
-fn few(all: &[String], most: usize) -> String {
+pub fn few(all: &[String], most: usize) -> String {
     let shown = all.iter().take(most).map(|one| plain(one)).collect::<Vec<_>>().join(", ");
     if all.len() > most { format!("{shown} and {} more", all.len() - most) } else { shown }
 }
