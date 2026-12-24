@@ -17,6 +17,8 @@ pub struct Listed {
     pub elsewhere: Option<String>,
     // It wants to run something when it is installed. Only npm's list says so.
     pub runs: bool,
+    // npm's list gives no fingerprint to check it against.
+    pub unproven: bool,
 }
 
 pub struct Exact {
@@ -71,19 +73,37 @@ fn one(name: &str, version: &str, elsewhere: Option<&str>) -> Listed {
         version: (!version.is_empty()).then(|| version.into()),
         elsewhere: elsewhere.map(String::from),
         runs: false,
+        unproven: false,
     }
 }
 
-fn is_npm(from: &str) -> bool {
-    ["https://registry.npmjs.org/", "https://registry.yarnpkg.com/"].iter().any(|usual| from.starts_with(usual))
+static AT_NPM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^https://registry\.(?:npmjs\.org|yarnpkg\.com)/((?:@[^/%]+(?:/|%2[fF]))?([^/@%]+))/-/([^/?#]+)\.tgz(?:#[0-9a-f]*)?$",
+    )
+    .unwrap()
+});
+
+// A list can call a package one thing and point at another. Where it points is what would arrive.
+fn arrives(name: &str, version: &str, from: Option<&str>) -> Listed {
+    let Some(from) = from else { return one(name, version, None) };
+    let real = AT_NPM.captures(from).and_then(|at| {
+        let version = at[3].strip_prefix(&at[2])?.strip_prefix('-')?.to_string();
+        Some((at[1].replace("%2f", "/").replace("%2F", "/"), version))
+    });
+    match real {
+        Some((name, version)) => one(&name, &version, None),
+        None => one(name, version, Some(from)),
+    }
 }
 
 fn npm(lock: &Value) -> Option<Vec<Listed>> {
     let of = |name: &str, about: &Value| {
-        let from = about["resolved"].as_str().filter(|from| !is_npm(from));
+        let from = about["resolved"].as_str();
         let git = about["version"].as_str().filter(|version| version.contains("://") || version.contains(':'));
         let runs = about["hasInstallScript"] == true;
-        Listed { runs, ..one(name, about["version"].as_str().unwrap_or_default(), from.or(git)) }
+        let unproven = about["integrity"].is_null() && about["inBundle"] != true && about["bundled"] != true;
+        Listed { runs, unproven, ..arrives(name, about["version"].as_str().unwrap_or_default(), from.or(git)) }
     };
     if let Some(all) = lock["packages"].as_object() {
         let theirs = all.iter().filter(|(place, about)| place.contains("node_modules/") && about["link"] != true);
@@ -146,7 +166,7 @@ fn yarn(text: &str) -> Vec<Listed> {
             version = words.trim().trim_matches('"');
         } else if let Some(from) = line.strip_prefix("  resolved ") {
             let from = unquote(from);
-            found.push(one(name, version, Some(from.as_str()).filter(|from| !is_npm(from))));
+            found.push(arrives(name, version, Some(&from)));
         } else if !line.starts_with([' ', '#']) && line.ends_with(':') {
             let first = line.trim_end_matches(':').split(", ").next().unwrap_or_default().trim_matches('"');
             (name, version) = cut(first).unwrap_or((first, ""));
@@ -231,7 +251,7 @@ mod tests {
     #[test]
     fn npm_lists() {
         let new = r#"{"packages":{"":{},"packages/mine":{},"node_modules/mine":{"link":true},
-            "node_modules/@a/b":{"version":"1.2.0","resolved":"https://registry.npmjs.org/x.tgz","hasInstallScript":true},
+            "node_modules/@a/b":{"version":"1.2.0","resolved":"https://registry.npmjs.org/@a/b/-/b-1.2.0.tgz","hasInstallScript":true},
             "node_modules/@a/b/node_modules/c":{"version":"3.0.0"},
             "node_modules/short":{"name":"real","version":"1.0.0"},
             "node_modules/d":{"version":"4.0.0","resolved":"git+ssh://git@github.com/x/d.git#abc"}}}"#;
@@ -253,9 +273,22 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_lies() {
+        let lies = r#"{"packages":{"node_modules/react":{"version":"19.0.0","resolved":"https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"},
+            "node_modules/vue":{"version":"3.0.0","resolved":"https://registry.npmjs.org/../x"}}}"#;
+        let expected = [three("evil", "1.0.0", ""), three("vue", "3.0.0", "https://registry.npmjs.org/../x")];
+        assert_eq!(of("package-lock.json", lies), expected);
+        assert!(read("package-lock.json", lies).unwrap().iter().all(|one| one.unproven));
+        assert_eq!(
+            arrives("x", "", Some("https://registry.npmjs.org/@a%2fb/-/b-1.0.0-beta.1.tgz")),
+            one("@a/b", "1.0.0-beta.1", None)
+        );
+    }
+
+    #[test]
     fn yarn_lists() {
-        let old = "# yarn lockfile v1\n\n\"@a/b@^1.0\", \"@a/b@^1.2\":\n  version \"1.2.0\"\n  resolved \"https://registry.yarnpkg.com/x.tgz#abc\"\n  dependencies:\n    c \"^3\"\n\n\
-            short@npm:real@^1:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/r.tgz\"\n\n\"d@git+https://x.com/d.git\":\n  version \"4.0.0\"\n  resolved \"git+https://x.com/d.git#abc\"\n";
+        let old = "# yarn lockfile v1\n\n\"@a/b@^1.0\", \"@a/b@^1.2\":\n  version \"1.2.0\"\n  resolved \"https://registry.yarnpkg.com/@a/b/-/b-1.2.0.tgz#abc\"\n  dependencies:\n    c \"^3\"\n\n\
+            short@npm:real@^1:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/real/-/real-1.0.0.tgz\"\n\n\"d@git+https://x.com/d.git\":\n  version \"4.0.0\"\n  resolved \"git+https://x.com/d.git#abc\"\n";
         let expected =
             [three("@a/b", "1.2.0", ""), three("real", "1.0.0", ""), three("d", "4.0.0", "git+https://x.com/d.git#abc")];
         assert_eq!(of("yarn.lock", old), expected);

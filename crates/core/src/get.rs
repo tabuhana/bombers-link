@@ -1,7 +1,5 @@
 // Gets a repo from GitHub: one exact version, as a zip. Without git, so a repo's own git settings never count.
 
-use std::fs::File;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -151,10 +149,10 @@ impl GitHub {
     }
 
     fn download(&self, url: &str, to: &Path) -> Result<()> {
-        let answer = self.agent.get(url).call().map_err(explain)?;
-        let mut body = answer.into_body().into_with_config().limit(MOST_ZIP).reader();
-        io::copy(&mut body, &mut File::create_new(to)?).context("the download stopped before it was done")?;
-        Ok(())
+        web::download(&self.agent, url, to, MOST_ZIP).map_err(|error| match error.downcast() {
+            Ok(error) => explain(error),
+            Err(other) => other,
+        })
     }
 }
 

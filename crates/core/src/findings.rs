@@ -3,6 +3,7 @@
 use std::fmt::{self, Display, Formatter};
 
 use crate::check::{Check, LookedUp};
+use crate::gather::Gathered;
 use crate::inside::{Does, Hidden, Inside};
 use crate::scanner::Scan;
 use crate::words::{Rows, few, number, plain, seen};
@@ -83,8 +84,11 @@ fn runs(check: &Check) -> Vec<String> {
     lines
 }
 
+fn or_nothing(lines: Vec<String>) -> Vec<String> {
+    if lines.is_empty() { vec!["nothing that was found".into()] } else { lines }
+}
+
 fn inside(rows: &mut Rows, inside: &Inside) -> fmt::Result {
-    let or_nothing = |lines: Vec<String>| if lines.is_empty() { vec!["nothing that was found".into()] } else { lines };
     rows.row("Hidden", &or_nothing(inside.hidden.iter().map(|(what, at)| format!("{} {}", hidden(*what), seen(at))).collect()))?;
     let mut brought = Vec::new();
     if !inside.programs.is_empty() {
@@ -118,6 +122,23 @@ impl Display for Check {
         rows.row("Packages", &packages(self))?;
         rows.row("Runs itself", &runs(self))?;
         inside(&mut rows, &self.inside)
+    }
+}
+
+impl Display for Gathered {
+    fn fmt(&self, out: &mut Formatter) -> fmt::Result {
+        if matches!(self.scan, Scan::Found(_)) {
+            writeln!(out, "  DON'T USE THIS ONE. Something in its packages is known to do harm.\n")?;
+        }
+        let mut rows = Rows { out };
+        rows.row("Packages", &[format!("{} got, none of them run", number(self.packages))])?;
+        rows.row("Virus scan", &scan(&self.scan))?;
+        let run: Vec<_> = self.run.iter().map(|(who, what)| format!("{} wants to run: {}", plain(who), plain(what))).collect();
+        rows.row("Runs itself", &or_nothing(run))?;
+        let programs = (!self.programs.is_empty()).then(|| {
+            format!("{}: {}", counted(self.programs.len(), "ready-made program", "ready-made programs"), few(&self.programs, 6))
+        });
+        rows.row("Brings", &or_nothing(programs.into_iter().collect()))
     }
 }
 

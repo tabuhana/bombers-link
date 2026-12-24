@@ -202,7 +202,7 @@ fn settings(files: &Files, name: &str, found: &mut Inside) {
     found.settings.push((name.into(), what));
 }
 
-fn is_program(start: &[u8]) -> bool {
+pub fn is_program(start: &[u8]) -> bool {
     let windows = || {
         let at = start.get(0x3c..0x40).and_then(|at| at.try_into().ok()).map(u32::from_le_bytes)? as usize;
         Some(start.get(at..at.checked_add(4)?)? == b"PE\0\0")

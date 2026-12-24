@@ -1,7 +1,12 @@
 // How Link talks to the outside: always encrypted, trusting what Windows trusts.
 
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -19,11 +24,40 @@ pub fn agent(https_only: bool) -> Agent {
         .new_agent()
 }
 
+pub fn download(agent: &Agent, url: &str, to: &Path, most: u64) -> Result<()> {
+    let answer = agent.get(url).call()?;
+    let mut body = answer.into_body().into_with_config().limit(most).reader();
+    io::copy(&mut body, &mut File::create_new(to)?).context("the download stopped before it was done")?;
+    Ok(())
+}
+
+// The sha256 of what really landed on the disk, written the way makers publish it.
+pub fn fingerprint(file: &Path) -> Result<String> {
+    let (mut file, mut sum, mut piece) = (File::open(file)?, Sha256::new(), vec![0; 1 << 16]);
+    loop {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            return Ok(sum.finalize().iter().map(|byte| format!("{byte:02x}")).collect());
+        }
+        sum.update(&piece[..read]);
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn a_known_fingerprint() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a"), "abc").unwrap();
+        let known = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(fingerprint(&folder.path().join("a")).unwrap(), known);
+    }
 
     // A site of our own on this PC, for one test. It is given what was asked for and what was sent.
     pub fn pretend(answer: fn(&str, &str) -> (u16, Vec<u8>)) -> String {

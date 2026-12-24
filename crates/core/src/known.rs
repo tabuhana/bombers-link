@@ -187,7 +187,13 @@ pub mod tests {
     }
 
     fn package(name: &str, version: Option<&str>, elsewhere: Option<&str>) -> Listed {
-        Listed { name: name.into(), version: version.map(String::from), elsewhere: elsewhere.map(String::from), runs: false }
+        Listed {
+            name: name.into(),
+            version: version.map(String::from),
+            elsewhere: elsewhere.map(String::from),
+            runs: false,
+            unproven: false,
+        }
     }
 
     #[test]

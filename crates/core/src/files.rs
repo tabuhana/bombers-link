@@ -108,9 +108,7 @@ impl Files {
 
     // Enough of a file to tell what kind it really is.
     pub fn start_of(&self, name: &str) -> Vec<u8> {
-        let mut start = Vec::new();
-        let read = fs::File::open(self.path(name)).and_then(|file| file.take(4096).read_to_end(&mut start));
-        read.map(|_| start).unwrap_or_default()
+        beginning(&self.path(name))
     }
 
     // Everything that is code or a script, whether or not it is part of what runs.
@@ -126,6 +124,12 @@ impl Files {
     pub fn code(&self, folder: &str) -> impl Iterator<Item = &str> {
         self.names.iter().filter(move |name| is_in(name, folder) && is_run(&name[start(folder)..])).map(String::as_str)
     }
+}
+
+pub fn beginning(file: &Path) -> Vec<u8> {
+    let mut start = Vec::new();
+    let read = fs::File::open(file).and_then(|file| file.take(4096).read_to_end(&mut start));
+    read.map(|_| start).unwrap_or_default()
 }
 
 pub fn join(folder: &str, name: &str) -> String {
