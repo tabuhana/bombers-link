@@ -25,6 +25,8 @@ pub struct Gathered {
     // What wants to run when it is installed, and what that is.
     pub run: BTreeMap<String, String>,
     pub programs: Vec<String>,
+    // Where in the repo its list of packages is.
+    pub top: String,
     folder: TempDir,
 }
 
@@ -32,12 +34,19 @@ impl Gathered {
     pub fn folder(&self) -> &Path {
         self.folder.path()
     }
+
+    // Each folder of packages, by its place. A repo with several projects has more than one.
+    pub fn modules(&self) -> Vec<String> {
+        let mut found = Files::open(self.folder()).map(|files| files.skipped().to_vec()).unwrap_or_default();
+        found.retain(|name| name.rsplit('/').next() == Some("node_modules"));
+        found
+    }
 }
 
 // `node` is the folder of a Node of ours.
 pub fn gather(files: &Files, folder: &str, node: &Path, home: &Home) -> Result<Gathered> {
     let work = home.work()?;
-    stage(files, folder, work.path())?;
+    let top = stage(files, folder, work.path())?;
     let done = npm(node, work.path(), home)?.output().context("npm couldn't be started")?;
     if !done.status.success() {
         let said = String::from_utf8_lossy(&done.stderr);
@@ -45,7 +54,7 @@ pub fn gather(files: &Files, folder: &str, node: &Path, home: &Home) -> Result<G
             said.lines().filter(|line| line.starts_with("npm ERR!") || line.starts_with("npm error")).take(6).collect();
         bail!("npm couldn't get the packages: {}", said.join(" "));
     }
-    let mut found = Gathered { packages: 0, scan: Scan::Clean, run: BTreeMap::new(), programs: Vec::new(), folder: work };
+    let mut found = Gathered { packages: 0, scan: Scan::Clean, run: BTreeMap::new(), programs: Vec::new(), top, folder: work };
     let got = found.folder().join("node_modules");
     if got.is_dir() {
         found.scan = scan(&got);
@@ -55,8 +64,8 @@ pub fn gather(files: &Files, folder: &str, node: &Path, home: &Home) -> Result<G
     Ok(found)
 }
 
-// Only the lists, and without the scripts in them.
-fn stage(files: &Files, folder: &str, to: &Path) -> Result<()> {
+// Only the lists, and without the scripts in them. Says where in the repo they are.
+fn stage(files: &Files, folder: &str, to: &Path) -> Result<String> {
     let list = lists::find(files, folder, &["npm", "pnpm", "yarn", "bun"])
         .context("it doesn't say which versions of its packages it wants")?;
     if list.tool != "npm" {
@@ -83,7 +92,8 @@ fn stage(files: &Files, folder: &str, to: &Path) -> Result<()> {
     // The one setting of its own that is kept: older projects can't be put together without it.
     let old_way =
         files.read(&join(top, ".npmrc")).unwrap_or_default().lines().any(|line| line.replace(' ', "") == "legacy-peer-deps=true");
-    put(".npmrc", format!("ignore-scripts=true\nregistry={REGISTRY}\nlegacy-peer-deps={old_way}\n"))
+    put(".npmrc", format!("ignore-scripts=true\nregistry={REGISTRY}\nlegacy-peer-deps={old_way}\n"))?;
+    Ok(top.into())
 }
 
 fn refuse(all: &[Listed]) -> Result<()> {
@@ -234,6 +244,7 @@ mod tests {
             scan: Scan::Clean,
             run: BTreeMap::new(),
             programs: Vec::new(),
+            top: String::new(),
             folder: tempfile::tempdir().unwrap(),
         };
         walk(folder.path(), "", &mut found).unwrap();

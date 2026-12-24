@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "crates/closed", "crates/channels", "crates/window"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,8 @@ publish = false
 
 [workspace.dependencies]
 link = { path = "crates/core" }
+closed = { path = "crates/closed" }
+window = { path = "crates/window" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "7"

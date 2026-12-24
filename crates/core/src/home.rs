@@ -6,6 +6,9 @@ use std::{env, fs};
 use anyhow::{Context, Result};
 use tempfile::TempDir;
 
+const ABOVE: &str = include_str!("above.js");
+const STEP: &str = include_str!("step.js");
+
 pub struct Home {
     folder: PathBuf,
 }
@@ -26,6 +29,27 @@ impl Home {
     // Tools are shared by every app that asks for the same version.
     pub fn tool(&self, name: &str, version: &str) -> PathBuf {
         self.folder.join("tools").join(name).join(version)
+    }
+
+    pub fn apps(&self) -> PathBuf {
+        self.folder.join("apps")
+    }
+
+    // What every Node in a box loads first.
+    pub fn first(&self) -> Result<PathBuf> {
+        let folder = self.tool("box", env!("CARGO_PKG_VERSION"));
+        fs::create_dir_all(&folder)?;
+        let own = env::current_exe()?;
+        // Beside Link itself, or one up from where a test runs.
+        let channels = own.ancestors().skip(1).take(2).map(|at| at.join("channels.dll")).find(|file| file.is_file());
+        let channels = fs::read(channels.context("a part of Link is missing: channels.dll")?)?;
+        for (name, now) in [("above.js", ABOVE.as_bytes()), ("step.js", STEP.as_bytes()), ("channels.dll", &channels)] {
+            let file = folder.join(name);
+            if fs::read(&file).ok().as_deref() != Some(now) {
+                fs::write(&file, now).with_context(|| format!("{} couldn't be written", file.display()))?;
+            }
+        }
+        Ok(folder)
     }
 
     // Downloads a tool keeps for next time. It can be thrown away whenever.
