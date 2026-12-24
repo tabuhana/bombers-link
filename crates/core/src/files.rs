@@ -1,0 +1,172 @@
+// The files of one project, by name, and reading them. Reading is all that is ever done with them.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+// Never somebody's own code: what tools put there.
+const NOT_THEIRS: [&str; 6] = [".git", "node_modules", "target", ".venv", "venv", "__pycache__"];
+
+// Theirs, but not part of what runs.
+const NOT_RUN: [&str; 24] = [
+    "docs",
+    "doc",
+    "documentation",
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "spec",
+    "e2e",
+    "cypress",
+    "playwright",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "stories",
+    "fixtures",
+    "benchmarks",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+];
+
+const CODE: [&str; 15] =
+    ["js", "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "astro", "html", "htm", "css", "scss", "py", "rs"];
+
+const MOST_TO_READ: u64 = 64_000_000;
+
+pub struct Files {
+    root: PathBuf,
+    // From the root, with `/` between the steps, in order.
+    names: Vec<String>,
+}
+
+impl Files {
+    pub fn open(root: &Path) -> Result<Self> {
+        let root = root.canonicalize().with_context(|| format!("{} isn't there", root.display()))?;
+        let mut names = Vec::new();
+        let mut left = vec![(root.clone(), String::new())];
+        while let Some((folder, before)) = left.pop() {
+            for entry in fs::read_dir(folder)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                let kind = entry.file_type()?;
+                if kind.is_dir() && !NOT_THEIRS.contains(&name.as_str()) {
+                    left.push((entry.path(), format!("{before}{name}/")));
+                } else if kind.is_file() {
+                    names.push(format!("{before}{name}"));
+                }
+            }
+        }
+        names.sort();
+        Ok(Self { root, names })
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.names.binary_search_by(|known| known.as_str().cmp(name)).is_ok()
+    }
+
+    pub fn has_folder(&self, folder: &str) -> bool {
+        self.names.iter().any(|name| is_in(name, folder))
+    }
+
+    // Bytes that aren't words become a mark, so an odd file is still read.
+    pub fn read(&self, name: &str) -> Option<String> {
+        if !self.has(name) {
+            return None;
+        }
+        let path = name.split('/').fold(self.root.clone(), |path, step| path.join(step));
+        let small = fs::metadata(&path).is_ok_and(|about| about.len() <= MOST_TO_READ);
+        small.then(|| fs::read(&path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())).flatten()
+    }
+
+    // The code of what runs, leaving out tests, docs, and the settings of the tools that build it.
+    pub fn code(&self, folder: &str) -> impl Iterator<Item = &str> {
+        self.names.iter().filter(move |name| is_in(name, folder) && is_run(&name[start(folder)..])).map(String::as_str)
+    }
+}
+
+pub fn join(folder: &str, name: &str) -> String {
+    if folder.is_empty() { name.into() } else { format!("{folder}/{name}") }
+}
+
+pub fn is_in(name: &str, folder: &str) -> bool {
+    folder.is_empty() || name.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn is_beside_the_point(folder: &str) -> bool {
+    folder.split('/').any(|step| NOT_RUN.contains(&step.to_lowercase().as_str()) || step.starts_with('.'))
+}
+
+fn start(folder: &str) -> usize {
+    if folder.is_empty() { 0 } else { folder.len() + 1 }
+}
+
+fn is_run(name: &str) -> bool {
+    let (folder, file) = name.rsplit_once('/').unwrap_or(("", name));
+    let mut dots = file.rsplit('.');
+    let kind = dots.next().unwrap_or_default().to_lowercase();
+    let before = dots.next().unwrap_or_default();
+    if !CODE.contains(&kind.as_str()) || file.starts_with('.') || name.starts_with("scripts/") {
+        return false;
+    }
+    let is_test = matches!(before, "test" | "spec" | "stories")
+        || (kind == "py" && (file.starts_with("test_") || file == "conftest.py"))
+        || matches!(file, "tests.rs" | "test.rs");
+    let is_tool = matches!(before, "config" | "d")
+        || file.contains(".config.")
+        || matches!(file, "gulpfile.js" | "Gruntfile.js" | "setup.py" | "build.rs");
+    !is_test && !is_tool && (folder.is_empty() || !is_beside_the_point(folder))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    // A project made for one test, on disk like a real one.
+    pub fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Files) {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            let path = folder.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let files = Files::open(folder.path()).unwrap();
+        (folder, files)
+    }
+
+    #[test]
+    fn only_what_runs_is_read_as_code() {
+        let names = [
+            "src/a.js",
+            "src/a.test.js",
+            "src/types.d.ts",
+            "docs/b.js",
+            "web/src/c.ts",
+            "web/tests/c.ts",
+            "node_modules/d/d.js",
+            "webpack.production.config.js",
+            "src/tests.rs",
+            "vite.config.ts",
+            ".eslintrc.js",
+            "scripts/e.js",
+            "readme.md",
+            "index.html",
+        ];
+        let (_folder, files) = project(&names.map(|name| (name, "x")));
+        assert_eq!(files.code("").collect::<Vec<_>>(), ["index.html", "src/a.js", "web/src/c.ts"]);
+        assert_eq!(files.code("web").collect::<Vec<_>>(), ["web/src/c.ts"]);
+        assert_eq!(files.code("docs").collect::<Vec<_>>(), ["docs/b.js"]);
+        assert!(files.has("readme.md") && !files.has("node_modules/d/d.js") && files.has_folder("web/src"));
+    }
+}
