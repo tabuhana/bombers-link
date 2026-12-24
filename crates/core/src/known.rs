@@ -54,6 +54,11 @@ impl Default for KnownList {
 }
 
 impl KnownList {
+    #[cfg(test)]
+    pub fn pretend(address: &str) -> Self {
+        Self { agent: web::agent(false), address: address.into() }
+    }
+
     pub fn look_up(&self, language: Language, packages: &[Listed]) -> Result<Known> {
         let ecosystem = match language {
             Language::JavaScript => "npm",
@@ -183,7 +188,7 @@ pub mod tests {
 
     // A list of our own, where `bad` and `taken` are harmful.
     pub fn known_list() -> KnownList {
-        KnownList { agent: web::agent(false), address: pretend(answer) }
+        KnownList::pretend(&pretend(answer))
     }
 
     fn package(name: &str, version: Option<&str>, elsewhere: Option<&str>) -> Listed {
@@ -216,7 +221,7 @@ pub mod tests {
 
     #[test]
     fn not_being_able_to_ask_is_an_error() {
-        let list = KnownList { agent: web::agent(false), address: pretend(|_, _| (500, Vec::new())) };
+        let list = KnownList::pretend(&pretend(|_, _| (500, Vec::new())));
         assert!(list.look_up(Language::Rust, &[package("a", Some("1"), None)]).is_err());
         assert_eq!(list.look_up(Language::Rust, &[]).unwrap(), Known::default());
     }

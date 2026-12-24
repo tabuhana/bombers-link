@@ -38,6 +38,11 @@ impl Default for NodeSite {
 }
 
 impl NodeSite {
+    #[cfg(test)]
+    pub fn pretend(address: &str) -> Self {
+        Self { agent: web::agent(false), address: address.into() }
+    }
+
     // The newest that fits what the project asks for, such as `16.20.2`.
     pub fn pick(&self, asked: Option<&str>) -> Result<String> {
         let mut answer = self.agent.get(format!("{}/index.json", self.address)).call().context("nodejs.org can't be reached")?;
@@ -181,7 +186,7 @@ mod tests {
     }
 
     fn site() -> NodeSite {
-        NodeSite { agent: web::agent(false), address: pretend(answer) }
+        NodeSite::pretend(&pretend(answer))
     }
 
     #[test]

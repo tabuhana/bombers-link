@@ -24,6 +24,7 @@ pub struct GitHub {
 // What GitHub says about a repo, before anything is downloaded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Version {
+    pub repo: u64,
     pub owner: String,
     pub name: String,
     pub about: Option<String>,
@@ -49,6 +50,7 @@ impl Got {
 
 #[derive(Deserialize)]
 struct RepoSays {
+    id: u64,
     name: String,
     owner: Owner,
     description: Option<String>,
@@ -84,6 +86,11 @@ impl Default for GitHub {
 }
 
 impl GitHub {
+    #[cfg(test)]
+    pub fn pretend(address: &str) -> Self {
+        Self::at(address, address, false)
+    }
+
     fn at(api: &str, zips: &str, https_only: bool) -> Self {
         Self { agent: web::agent(https_only), api: api.into(), zips: zips.into() }
     }
@@ -98,6 +105,7 @@ impl GitHub {
             bail!("GitHub's answer about {whole} makes no sense");
         }
         Ok(Version {
+            repo: repo.id,
             owner: repo.owner.login,
             name: repo.name,
             about: repo.description.filter(|about| !about.trim().is_empty()),
@@ -182,11 +190,11 @@ mod tests {
     // A GitHub of our own on this PC, with one repo whose only branches are `main` and `new/look`.
     fn github() -> GitHub {
         let address = pretend(answer);
-        GitHub::at(&address, &address, false)
+        GitHub::pretend(&address)
     }
 
     fn answer(path: &str, _: &str) -> (u16, Vec<u8>) {
-        let repo = r#"{"name":"Art","owner":{"login":"Me"},"description":" ","archived":true,"default_branch":"main"}"#;
+        let repo = r#"{"id":7,"name":"Art","owner":{"login":"Me"},"description":" ","archived":true,"default_branch":"main"}"#;
         let commits = format!(r#"[{{"sha":"{SHA}","commit":{{"committer":{{"date":"2025-10-15T15:52:07Z"}}}}}}]"#);
         match path {
             "/repos/me/art" => (200, repo.into()),

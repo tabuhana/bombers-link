@@ -1,0 +1,212 @@
+// The whole life of an app, from a GitHub of our own on this PC. The app is a tiny one of ours, in three versions.
+
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::sync::Mutex;
+
+use tempfile::TempDir;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use super::*;
+use crate::web::tests::pretend;
+
+// Which version GitHub has now, and its number for the repo.
+static NOW: Mutex<(usize, u64)> = Mutex::new((1, 7));
+// They share the one GitHub.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+const NODE: &str = "16.20.2";
+const MAKES: &str = "const fs = require('fs'); fs.mkdirSync('dist'); fs.writeFileSync('dist/index.html', 'made VERSION');";
+
+#[derive(Default)]
+struct Person {
+    answers: Vec<&'static str>,
+    heard: String,
+}
+
+impl Talk for Person {
+    fn say(&mut self, text: &str) {
+        self.heard += &format!("{text}\n");
+    }
+
+    fn ask(&mut self, question: &str) -> Result<String> {
+        self.say(question);
+        assert!(!self.answers.is_empty(), "nobody expected: {question}");
+        Ok(self.answers.remove(0).into())
+    }
+}
+
+fn github(path: &str, _: &str) -> (u16, Vec<u8>) {
+    let (version, repo) = *NOW.lock().unwrap();
+    let sha = version.to_string().repeat(40);
+    match path {
+        "/repos/Me/Toy" => {
+            let said =
+                format!(r#"{{"id":{repo},"name":"Toy","owner":{{"login":"Me"}},"archived":false,"default_branch":"main"}}"#);
+            (200, said.into())
+        }
+        "/repos/Me/Toy/commits?per_page=1&sha=main" => {
+            (200, format!(r#"[{{"sha":"{sha}","commit":{{"committer":{{"date":"2026-01-0{version}T00:00:00Z"}}}}}}]"#).into())
+        }
+        path if path == format!("/Me/Toy/zip/{sha}") => {
+            // The third can't be built.
+            let makes = if version == 3 { "process.exit(3)".into() } else { MAKES.replace("VERSION", &version.to_string()) };
+            let list = format!(r#"{{"name":"toy","version":"{version}.0.0","scripts":{{"build":"node make.js"}}}}"#);
+            let lock = r#"{"name":"toy","lockfileVersion":2,"packages":{"":{"name":"toy"}}}"#;
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let files = [
+                ("package.json", list.as_str()),
+                ("package-lock.json", lock),
+                ("make.js", &makes),
+                ("index.html", "source"),
+                ("LICENSE.md", "terms"),
+            ];
+            for (name, text) in files {
+                zip.start_file(format!("Toy-1/{name}"), SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            (200, zip.finish().unwrap().into_inner())
+        }
+        _ => (404, Vec::new()),
+    }
+}
+
+fn node(path: &str, _: &str) -> (u16, Vec<u8>) {
+    assert_eq!(path, "/index.json");
+    (200, format!(r#"[{{"version":"v{NODE}","files":["win-x64-zip"],"lts":"Gallium"}}]"#).into())
+}
+
+fn link(folder: &Path) -> Link {
+    Link {
+        github: GitHub::pretend(&pretend(github)),
+        known: KnownList::pretend(&pretend(|_, _| (200, br#"{"results":[]}"#.to_vec()))),
+        node: NodeSite::pretend(&pretend(node)),
+        home: Home::at(folder),
+    }
+}
+
+fn set(version: usize, repo: u64) {
+    *NOW.lock().unwrap() = (version, repo);
+}
+
+// Added without building, for what doesn't need a Node.
+fn with_first(link: &Link) -> TempDir {
+    set(1, 7);
+    let page = tempfile::tempdir().unwrap();
+    fs::write(page.path().join("index.html"), "made 1").unwrap();
+    let version = link.github.find(&address::read("Me/Toy").unwrap()).unwrap();
+    link.home.keep(&App::of(&version, &[], &[]), page.path()).unwrap();
+    page
+}
+
+fn page(link: &Link) -> String {
+    let app = link.home.find_app("toy").unwrap();
+    fs::read_to_string(link.home.page(&app).join("index.html")).unwrap()
+}
+
+fn draw(link: &Link) {
+    let saves = link.home.saves(&link.home.find_app("toy").unwrap());
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("drawing"), "mine").unwrap();
+}
+
+fn drawing(link: &Link) -> String {
+    fs::read_to_string(link.home.saves(&link.home.find_app("toy").unwrap()).join("drawing")).unwrap()
+}
+
+#[test]
+fn what_an_update_refuses() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    let mut person = Person::default();
+    assert!(link.update("toy", &mut person).unwrap_err().to_string().contains("no app"));
+    with_first(&link);
+    assert!(link.add("Me/Toy", &mut person).unwrap_err().to_string().contains("already there"));
+    link.update("toy", &mut person).unwrap();
+    assert!(person.heard.contains("already the newest"), "{}", person.heard);
+    // Someone else took the name.
+    set(2, 8);
+    assert!(link.update("toy", &mut person).unwrap_err().to_string().contains("another project"));
+    set(2, 7);
+    let window = link.home.while_open(&link.home.find_app("toy").unwrap()).unwrap();
+    assert!(link.update("toy", &mut person).unwrap_err().to_string().contains("is open"));
+    drop(window);
+    let busy = link.home.while_busy().unwrap();
+    assert!(link.update("toy", &mut person).unwrap_err().to_string().contains("busy"));
+    drop(busy);
+    assert_eq!(page(&link), "made 1");
+}
+
+#[test]
+fn removing_asks_about_the_saves() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    with_first(&link);
+    let remove = |answer| {
+        let mut person = Person { answers: vec![answer], ..Default::default() };
+        link.remove("toy", &mut person).unwrap();
+        person.heard
+    };
+    assert!(remove("").contains("hasn't saved anything"));
+    draw(&link);
+    for unclear in ["", "yes", "y", "remove"] {
+        assert!(remove(unclear).contains("Nothing was removed"));
+    }
+    assert_eq!((page(&link), drawing(&link)), ("made 1".into(), "mine".into()));
+    assert!(remove("Keep").contains("still here"));
+    assert_eq!(drawing(&link), "mine");
+    assert!(link.update("toy", &mut Person::default()).unwrap_err().to_string().contains("was removed"));
+    assert!(remove("keep").contains("Nothing was removed"));
+    assert_eq!(drawing(&link), "mine");
+    assert!(remove("delete").contains("so is what it saved"));
+    assert!(link.home.find_app("toy").is_err());
+}
+
+// Builds for real in the box, with the Node in Link's own folder, or it says that there is none. It takes half a minute:
+// cargo test -p link -- --ignored
+#[test]
+#[ignore]
+fn a_whole_life() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let own = Home::find().unwrap().tool("node", NODE);
+    assert!(own.join("node.exe").is_file(), "this needs Node {NODE} in Link's own folder");
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    crate::build::copy(&own, &link.home.tool("node", NODE)).unwrap();
+    let person = |answer| Person { answers: vec![answer], ..Default::default() };
+
+    set(1, 7);
+    let mut yes = person("yes");
+    link.add("https://github.com/Me/Toy", &mut yes).unwrap();
+    println!("{}", yes.heard);
+    assert_eq!(page(&link), "made 1");
+    assert_eq!(link.home.find_app("toy").unwrap().tools.unwrap(), [format!("node/{NODE}")]);
+    draw(&link);
+
+    set(2, 7);
+    let mut no = person("no");
+    link.update("toy", &mut no).unwrap();
+    assert!(no.heard.contains("still there"));
+    assert_eq!((page(&link), drawing(&link)), ("made 1".into(), "mine".into()));
+    let mut yes = person("yes");
+    link.update("toy", &mut yes).unwrap();
+    println!("{}", yes.heard);
+    assert_eq!((page(&link), drawing(&link)), ("made 2".into(), "mine".into()));
+    assert_eq!(fs::read_to_string(link.home.apps().join("me-toy/licence/LICENSE.md")).unwrap(), "terms");
+
+    set(3, 7);
+    let error = format!("{:#}", link.update("toy", &mut person("yes")).unwrap_err());
+    println!("{error}");
+    assert!(error.contains("still there") && error.contains("failed (3)"));
+    assert_eq!((page(&link), drawing(&link)), ("made 2".into(), "mine".into()));
+    assert_eq!(link.home.find_app("toy").unwrap().day, "2026-01-02");
+
+    link.remove("toy", &mut person("keep")).unwrap();
+    assert!(!link.home.tools().exists() && !link.home.caches().exists());
+    assert_eq!(drawing(&link), "mine");
+    assert_eq!(fs::read_dir(folder.path().join("work")).unwrap().count(), 0);
+}

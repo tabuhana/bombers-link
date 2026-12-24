@@ -1,0 +1,186 @@
+// Adding, updating and removing an app, from the first step to the last. Whoever uses it shows what is said and passes
+// on what the person answers.
+
+use anyhow::{Result, bail};
+
+use crate::address::{self, Address};
+use crate::apps::App;
+use crate::build::build;
+use crate::check::check;
+use crate::files::Files;
+use crate::gather::gather;
+use crate::get::GitHub;
+use crate::home::Home;
+use crate::kind::Kind;
+use crate::known::KnownList;
+use crate::look::What;
+use crate::node::NodeSite;
+use crate::scanner::Scan;
+
+pub trait Talk {
+    fn say(&mut self, text: &str);
+    fn ask(&mut self, question: &str) -> Result<String>;
+}
+
+pub struct Link {
+    pub github: GitHub,
+    pub known: KnownList,
+    pub node: NodeSite,
+    pub home: Home,
+}
+
+impl Link {
+    pub fn find() -> Result<Self> {
+        Ok(Self { github: GitHub::default(), known: KnownList::default(), node: NodeSite::default(), home: Home::find()? })
+    }
+
+    pub fn add(&self, link: &str, talk: &mut dyn Talk) -> Result<()> {
+        let _busy = self.home.while_busy()?;
+        self.make(&address::read(link)?, None, talk)
+    }
+
+    pub fn update(&self, name: &str, talk: &mut dyn Talk) -> Result<()> {
+        let _busy = self.home.while_busy()?;
+        let app = self.home.find_app(name)?;
+        if !self.home.is_there(&app) {
+            bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
+        }
+        self.make(&app.address(), Some(app), talk)
+    }
+
+    // The same steps in the same order for a new app and a new version: what was fine about the last one says nothing
+    // about this one.
+    fn make(&self, address: &Address, now: Option<App>, talk: &mut dyn Talk) -> Result<()> {
+        let version = self.github.find(address)?;
+        if let Some(now) = &now {
+            if now.commit == version.commit {
+                talk.say(&format!("{} is already the newest version, from {}.", now.name, now.day));
+                return Ok(());
+            }
+            if now.repo != 0 && now.repo != version.repo {
+                bail!("another project has the name {}/{} now, so nothing was changed", now.owner, now.name);
+            }
+            talk.say(&format!("You have {} from {}. There is one from {}.", now.name, now.day, version.day));
+            if now.owner != version.owner {
+                talk.say(&format!("It has a new owner: it was {}, and is now {}.", now.owner, version.owner));
+            }
+        }
+        let mut app = App::of(&version, &address.rest, &[]);
+        if let Some(now) = &now {
+            // Its folder and its saves go by the name it was added with.
+            (app.id, app.name) = (now.id.clone(), now.name.clone());
+        } else if self.home.all()?.iter().any(|one| one.id == app.id && self.home.is_there(one)) {
+            bail!("{} is already there. Get its newest version with: bombers-link update {0}", app.name);
+        }
+        let _closed = self.home.while_closed(&app)?;
+
+        talk.say(&format!("Getting {}/{} to read its files...\n", version.owner, version.name));
+        let got = self.github.get(version, &self.home)?;
+        talk.say(&format!("{got}\nLooking up its packages and scanning its files...\n"));
+        let (look, check) = check(&got.files(), &got.version.folder, &self.known)?;
+        talk.say(&format!("{look}\n{check}"));
+        if check.is_harmful() {
+            bail!("something in it is known to do harm, so nothing more was downloaded");
+        }
+        let What::Known(what) = look.what else { bail!("Link doesn't know what this is, so it can't tell what it needs") };
+        let Some(("Node", asked)) = &what.needs.language else { bail!("Link can only get what a Node project needs so far") };
+        if what.part.kind != Kind::Page && what.part.kind != Kind::Game {
+            bail!("Link can only build projects that become a page so far");
+        }
+        let node = self.node.pick(asked.as_deref())?;
+        app.tools = Some(vec![format!("node/{node}")]);
+        talk.say(&format!("Getting Node {node}..."));
+        let node = self.node.get(&node, &self.home)?;
+        talk.say("Getting its packages and scanning them. This can take minutes...\n");
+        let folder = &what.part.folder;
+        let gathered = gather(&Files::open(&got.files())?, folder, &node, &self.home)?;
+        talk.say(&gathered.to_string());
+        if matches!(gathered.scan, Scan::Found(_)) {
+            self.home.tidy()?;
+            bail!("something in its packages is known to do harm, so it wasn't built");
+        }
+        talk.say("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.\n");
+        if !is(&talk.ask("Build it in a closed box, without internet and without your files? Type yes: ")?, "yes") {
+            self.home.tidy()?;
+            talk.say(if now.is_some() {
+                "Not updated. The version you had is still there."
+            } else {
+                "Not built, and nothing of it is kept."
+            });
+            return Ok(());
+        }
+        talk.say(&format!("Building {}...", app.name));
+        let built = build(&got.files(), folder, gathered, &node, &self.home, &app.box_name());
+        let kept = built.and_then(|built| {
+            self.home.keep(&app, &built.page)?;
+            self.home.keep_licence(&app, &got.files())
+        });
+        self.home.tidy()?;
+        if let Err(error) = kept {
+            return Err(error.context(if now.is_some() {
+                "the new version couldn't be made, and the one you had is still there"
+            } else {
+                "it couldn't be made, and nothing of it is kept"
+            }));
+        }
+        talk.say(&if now.is_some() {
+            format!("{} is now the version from {}. What it saved is as it was.", app.name, app.day)
+        } else {
+            format!("It's ready. Open it with: bombers-link open {}", app.name)
+        });
+        Ok(())
+    }
+
+    pub fn remove(&self, name: &str, talk: &mut dyn Talk) -> Result<()> {
+        let _busy = self.home.while_busy()?;
+        let app = self.home.find_app(name)?;
+        let _closed = self.home.while_closed(&app)?;
+        let (name, there, saved) = (&app.name, self.home.is_there(&app), self.home.has_saved(&app));
+        let saves_too = match (there, saved) {
+            (true, true) => {
+                let said = talk.ask(&format!(
+                    "Remove {name}, and what about what it saved, such as things you made in it?\n\
+                     Type keep to leave that here for when you add it again, or delete to lose it for good: "
+                ))?;
+                if !is(&said, "keep") && !is(&said, "delete") {
+                    talk.say("Nothing was removed.");
+                    return Ok(());
+                }
+                is(&said, "delete")
+            }
+            (true, false) => {
+                if !is(&talk.ask(&format!("Remove {name}? It hasn't saved anything. Type yes: "))?, "yes") {
+                    talk.say("Nothing was removed.");
+                    return Ok(());
+                }
+                true
+            }
+            (false, _) => {
+                let asked =
+                    format!("{name} was removed before, and what it saved is still here. Type delete to lose that for good: ");
+                if !is(&talk.ask(&asked)?, "delete") {
+                    talk.say("Nothing was removed.");
+                    return Ok(());
+                }
+                true
+            }
+        };
+        self.home.remove(&app, saves_too)?;
+        self.home.tidy()?;
+        talk.say(&match (saved, saves_too) {
+            (true, false) => {
+                format!("{name} is gone. What it saved is still here, and it finds that back when you add it again.")
+            }
+            (true, true) => format!("{name} is gone, and so is what it saved."),
+            _ => format!("{name} is gone."),
+        });
+        Ok(())
+    }
+}
+
+fn is(said: &str, word: &str) -> bool {
+    said.trim().eq_ignore_ascii_case(word)
+}
+
+#[cfg(test)]
+mod tests;

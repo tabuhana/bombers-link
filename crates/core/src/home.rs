@@ -28,7 +28,19 @@ impl Home {
 
     // Tools are shared by every app that asks for the same version.
     pub fn tool(&self, name: &str, version: &str) -> PathBuf {
-        self.folder.join("tools").join(name).join(version)
+        self.tools().join(name).join(version)
+    }
+
+    pub fn tools(&self) -> PathBuf {
+        self.folder.join("tools")
+    }
+
+    pub fn caches(&self) -> PathBuf {
+        self.folder.join("cache")
+    }
+
+    pub fn locks(&self) -> PathBuf {
+        self.folder.join("locks")
     }
 
     pub fn apps(&self) -> PathBuf {
@@ -54,7 +66,7 @@ impl Home {
 
     // Downloads a tool keeps for next time. It can be thrown away whenever.
     pub fn cache(&self, tool: &str) -> Result<PathBuf> {
-        let cache = self.folder.join("cache").join(tool);
+        let cache = self.caches().join(tool);
         fs::create_dir_all(&cache).with_context(|| format!("{} couldn't be made", cache.display()))?;
         Ok(cache)
     }

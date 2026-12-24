@@ -1,6 +1,7 @@
 // A plain window that shows a finished app until Happy Mask does. The app gets its own files and its own saves, and
 // nothing else: no internet, no other program on this PC, no camera, no downloads, no other windows.
 
+mod file;
 mod page;
 
 use std::cell::Cell;
@@ -27,15 +28,19 @@ const CLASS: PCWSTR = w!("BombersLinkApp");
 const RULES: &str = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src 'self' data: blob:; \
     form-action 'self'; frame-src 'self' data: blob:; webrtc 'block'";
 
+// A page can't bring up Windows' file dialogs itself: what it may save goes through `file`.
 // No address is ever looked up, and all that would still go out is sent to a door on this PC with nobody behind it.
 const SHUT: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND\" --proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback> \
     --webrtc-ip-handling-policy=disable_non_proxied_udp --disable-background-networking --no-pings \
+    --disable-blink-features=FileSystemAccess,FileSystemAccessLocal \
     --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI";
 
 pub struct App<'a> {
     pub title: &'a str,
     pub page: &'a Path,
     pub saves: &'a Path,
+    // One at a time, and only where the person says in Windows' own dialog.
+    pub may_save_files: bool,
 }
 
 // Comes back when the window is closed.
@@ -84,6 +89,7 @@ fn run(app: &App, way: &Way) -> Result<String> {
         serve(&environment, &view, page, way.is_shut())?;
         if way.is_shut() {
             shut(&view)?;
+            file::answer(&view, window, app.saves, app.may_save_files)?;
         }
         let mut place = RECT::default();
         GetClientRect(window, &mut place)?;
@@ -178,6 +184,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, one: WPARAM, two: LPA
             WM_SETFOCUS => with(&|view| {
                 let _ = view.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }),
+            file::ASK => file::ask(window),
             WM_CLOSE | WM_TIMER => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, one, two),
         }
@@ -277,10 +284,6 @@ unsafe fn shut(view: &ICoreWebView2) -> Result<()> {
             &PermissionRequestedEventHandler::create(Box::new(|_, asked| {
                 asked.map_or(Ok(()), |asked| asked.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY))
             })),
-            &mut 0,
-        )?;
-        view.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
-            &DownloadStartingEventHandler::create(Box::new(|_, asked| asked.map_or(Ok(()), |asked| asked.SetCancel(true)))),
             &mut 0,
         )?;
         // Such as `mailto:`, which would start another program.

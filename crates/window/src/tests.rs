@@ -49,6 +49,7 @@ const attempt = async (name, act) => { try { said.push(`${name}=${await Promise.
   // Only where it must be refused: open, these would ask the person at this PC.
   if (SHUT) await attempt('camera', async () => (await navigator.mediaDevices.getUserMedia({ video: true })) && 'yes');
   if (SHUT) await attempt('clipboard', async () => (await navigator.clipboard.readText()) && 'yes');
+  if (SHUT) said.push(`pickers=${['showSaveFilePicker', 'showOpenFilePicker', 'showDirectoryPicker'].filter((name) => name in window).length}`);
   localStorage.times = 1 + Number(localStorage.times || 0);
   said.push(`times=${localStorage.times}`);
   await wait(2500);
@@ -231,7 +232,7 @@ fn nothing_gets_out_and_saves_stay() {
     let open = door();
     let saves = tempfile::tempdir().unwrap();
     let app = |page: &tempfile::TempDir, saves: &Path, shut| {
-        run(&App { title: "try", page: page.path(), saves }, &Way::Unseen { shut }).unwrap()
+        run(&App { title: "try", page: page.path(), saves, may_save_files: false }, &Way::Unseen { shut }).unwrap()
     };
     let said = app(&tries(&open, false), &saves.path().join("open"), false);
     let got: BTreeSet<_> = open.knocked.lock().unwrap().clone();
@@ -263,7 +264,48 @@ fn nothing_gets_out_and_saves_stay() {
     let got = shut.knocked.lock().unwrap().clone();
     println!("SHUT\n{first}\n{second}\n{got:?}");
     assert_eq!(got, BTreeSet::new());
-    assert_eq!(first, "done own=mine window=no code=yes gone=404 file=no camera=no clipboard=no times=1");
+    assert_eq!(first, "done own=mine window=no code=yes gone=404 file=no camera=no clipboard=no pickers=0 times=1");
     assert_eq!(second, first.replace("times=1", "times=2").replace("own=mine", "own=new"));
     assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
+}
+
+const SAVES: &str = r#"<!doctype html><title>start</title><body><script>
+const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob(['a drawing'])), download: 'NAME' });
+document.body.append(link); link.click();
+setTimeout(() => { document.title = 'done'; }, 1500);
+</script>"#;
+
+static OFFERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PLACE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+#[test]
+fn a_file_goes_only_where_the_person_says() {
+    end_together();
+    look_out();
+    let folder = tempfile::tempdir().unwrap();
+    let page = folder.path().join("page");
+    fs::create_dir(&page).unwrap();
+    file::PICKS.set(Some(|name| {
+        OFFERED.lock().unwrap().push(name.into());
+        PLACE.lock().unwrap().clone()
+    }));
+    let place = folder.path().join("mine.txt");
+    // Each with saves of its own: what one was refused doesn't count for the next.
+    let tries = |name: &str, picks: Option<&str>, may: bool| {
+        fs::write(page.join("index.html"), SAVES.replace("NAME", name)).unwrap();
+        *PLACE.lock().unwrap() = picks.map(|name| folder.path().join(name));
+        let saves = folder.path().join("saves").join(name).join(may.to_string());
+        thread::sleep(Duration::from_millis(2100));
+        run(&App { title: "try", page: &page, saves: &saves, may_save_files: may }, &Way::Unseen { shut: true }).unwrap();
+        assert_eq!(fs::read_dir(saves.join("files")).unwrap().count(), 0, "a piece of it was left behind");
+        std::mem::take(&mut *OFFERED.lock().unwrap())
+    };
+    assert_eq!(tries("art.txt", Some("mine.txt"), false), Vec::<String>::new());
+    assert!(!place.exists());
+    assert_eq!(tries("no.txt", None, true), ["no.txt"]);
+    assert_eq!(tries("run.exe", Some("mine.txt"), true), Vec::<String>::new());
+    assert_eq!(tries("b.txt", Some("mine.exe"), true), ["b.txt"]);
+    assert!(!place.exists() && !place.with_extension("exe").exists());
+    assert_eq!(tries("art.txt", Some("mine.txt"), true), ["art.txt"]);
+    assert_eq!(fs::read_to_string(place).unwrap(), "a drawing");
 }

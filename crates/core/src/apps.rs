@@ -1,11 +1,15 @@
 // The apps Link looks after. Each has a folder with its finished page, what it saves, and where it came from.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::address::Address;
 use crate::build::copy;
 use crate::get::Version;
 use crate::home::Home;
@@ -20,10 +24,19 @@ pub struct App {
     pub day: String,
     // A folder in the repo, when the link was to one.
     pub folder: String,
+    // GitHub's own number for the repo. A name can be given to another project later, and a number can't.
+    #[serde(default)]
+    pub repo: u64,
+    // What came after the repo in its link, such as a branch. Updates come from there too.
+    #[serde(default)]
+    pub rest: Vec<String>,
+    // Such as `node/16.20.2`. Apps from before this was written down don't say.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
 }
 
 impl App {
-    pub fn of(version: &Version) -> Self {
+    pub fn of(version: &Version, rest: &[String], tools: &[String]) -> Self {
         let mut id = format!("{}-{}", version.owner, version.name);
         if !version.folder.is_empty() {
             id = format!("{id}-{}", version.folder);
@@ -36,7 +49,14 @@ impl App {
             commit: version.commit.clone(),
             day: version.day.clone(),
             folder: version.folder.clone(),
+            repo: version.repo,
+            rest: rest.into(),
+            tools: Some(tools.into()),
         }
+    }
+
+    pub fn address(&self) -> Address {
+        Address { owner: self.owner.clone(), name: self.name.clone(), rest: self.rest.clone() }
     }
 
     // What its box is called. Windows takes no more than 64 letters.
@@ -54,48 +74,145 @@ impl Home {
         self.app(&app.id).join("page")
     }
 
-    // Never touched by anything but the app itself.
+    // Never touched by anything but the app itself, unless the person says to delete it.
     pub fn saves(&self, app: &App) -> PathBuf {
         self.app(&app.id).join("saves")
+    }
+
+    // Not when it was removed and only what it saved is still here.
+    pub fn is_there(&self, app: &App) -> bool {
+        self.page(app).join("index.html").is_file()
+    }
+
+    pub fn has_saved(&self, app: &App) -> bool {
+        fs::read_dir(self.saves(app)).is_ok_and(|mut saved| saved.next().is_some())
+    }
+
+    // Held while the app is open. More than one window may.
+    pub fn while_open(&self, app: &App) -> Result<File> {
+        let file = self.lock(&app.id)?;
+        file.try_lock_shared()
+            .with_context(|| format!("{} is being updated or removed. Try again when that's done", app.name))?;
+        Ok(file)
+    }
+
+    // Held while the app is changed, so that nothing is taken away under an open window.
+    pub fn while_closed(&self, app: &App) -> Result<File> {
+        let file = self.lock(&app.id)?;
+        file.try_lock()
+            .with_context(|| format!("{} is open. Close its window first, so that nothing you made is lost", app.name))?;
+        Ok(file)
+    }
+
+    // Held while anything is added, updated or removed: they share tools and can't tidy up under each other.
+    pub fn while_busy(&self) -> Result<File> {
+        let file = self.lock("link itself")?;
+        file.try_lock().context("Link is still busy with another app. Try again when that's done")?;
+        Ok(file)
+    }
+
+    fn lock(&self, name: &str) -> Result<File> {
+        let folder = self.locks();
+        fs::create_dir_all(&folder)?;
+        Ok(File::options().create(true).truncate(false).write(true).open(folder.join(name))?)
     }
 
     // Puts a finished page in place of the one that was there. What the app saved stays as it is.
     pub fn keep(&self, app: &App, page: &Path) -> Result<()> {
         let folder = self.app(&app.id);
         let (new, now, old) = (folder.join("page.new"), folder.join("page"), folder.join("page.old"));
-        for left in [&new, &old] {
-            if left.exists() {
-                fs::remove_dir_all(left)?;
-            }
-        }
+        clear(&new)?;
         copy(page, &new)?;
         if !new.join("index.html").is_file() {
             bail!("the finished page has no first page");
         }
+        clear(&old)?;
         if now.exists() {
-            fs::rename(&now, &old)?;
+            fs::rename(&now, &old).context("the version that was there couldn't be put aside")?;
         }
-        fs::rename(&new, &now).context("the finished page couldn't be put in place")?;
+        if let Err(error) = fs::rename(&new, &now) {
+            let _ = fs::rename(&old, &now);
+            return Err(error).context("the finished page couldn't be put in place");
+        }
         fs::write(folder.join("app.json"), serde_json::to_string_pretty(app)?)?;
-        if old.exists() {
-            fs::remove_dir_all(old)?;
+        clear(&old)
+    }
+
+    // Its maker's terms stay with it, whatever becomes of the rest.
+    pub fn keep_licence(&self, app: &App, repo: &Path) -> Result<()> {
+        let to = self.app(&app.id).join("licence");
+        clear(&to)?;
+        for entry in fs::read_dir(repo)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let is_one = ["license", "licence", "unlicense", "copying", "notice"].iter().any(|start| name.starts_with(start));
+            if is_one && entry.file_type()?.is_file() {
+                fs::create_dir_all(&to)?;
+                fs::copy(entry.path(), to.join(entry.file_name()))?;
+            }
         }
         Ok(())
     }
 
+    // Takes its page away, and what it saved only when the person said so.
+    pub fn remove(&self, app: &App, saves_too: bool) -> Result<()> {
+        let folder = self.app(&app.id);
+        if saves_too || !self.has_saved(app) {
+            // First aside in one move. If something still has it open nothing has been lost yet.
+            let gone = folder.with_file_name(format!("{}.gone", app.id));
+            clear(&gone)?;
+            aside(&folder, &gone).with_context(|| format!("{} couldn't be removed, and is still all there", app.name))?;
+            return clear(&gone);
+        }
+        let gone = folder.join("page.gone");
+        clear(&gone)?;
+        aside(&self.page(app), &gone).with_context(|| format!("{} couldn't be removed, and is still all there", app.name))?;
+        for left in [gone, folder.join("licence"), folder.join("page.new"), folder.join("page.old")] {
+            clear(&left)?;
+        }
+        Ok(())
+    }
+
+    // Tools that no app uses any more. An app that doesn't say which it uses keeps them all.
+    pub fn tidy(&self) -> Result<()> {
+        let apps: Vec<_> = self.all()?.into_iter().filter(|app| self.is_there(app)).collect();
+        if apps.is_empty() {
+            clear(&self.tools())?;
+            return clear(&self.caches());
+        }
+        let Some(used) = apps.iter().map(|app| app.tools.as_deref()).collect::<Option<Vec<_>>>() else { return Ok(()) };
+        let nodes = self.tools().join("node");
+        if nodes.is_dir() {
+            for entry in fs::read_dir(nodes)? {
+                let entry = entry?;
+                let name = format!("node/{}", entry.file_name().to_string_lossy());
+                if !used.iter().any(|tools| tools.contains(&name)) {
+                    clear(&entry.path())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Also the ones that were removed, as long as what they saved is here.
     pub fn all(&self) -> Result<Vec<App>> {
         if !self.apps().is_dir() {
             return Ok(Vec::new());
         }
         let mut all = Vec::new();
         for entry in fs::read_dir(self.apps())? {
-            let about = entry?.path().join("app.json");
-            if about.is_file() {
-                all.push(
-                    serde_json::from_str(&fs::read_to_string(&about)?)
-                        .with_context(|| format!("{} can't be read", about.display()))?,
-                );
+            let folder = entry?.path();
+            let about = folder.join("app.json");
+            if !about.is_file() || folder.extension().is_some() {
+                continue;
             }
+            let app: App = serde_json::from_str(&fs::read_to_string(&about)?)
+                .with_context(|| format!("{} can't be read", about.display()))?;
+            // Everything about an app is done in the folder its name points at, so it has to be this one.
+            if folder.file_name().is_none_or(|name| name != app.id.as_str()) {
+                bail!("{} is about another app", about.display());
+            }
+            all.push(app);
         }
         all.sort_by(|one: &App, other| one.id.cmp(&other.id));
         Ok(all)
@@ -113,12 +230,31 @@ impl Home {
     }
 }
 
+// The web view can take a moment to let go of an app's files after its window has closed.
+fn aside(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..20 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    fs::rename(from, to)
+}
+
+fn clear(folder: &Path) -> Result<()> {
+    if folder.exists() {
+        fs::remove_dir_all(folder).with_context(|| format!("{} couldn't be taken away", folder.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn app(owner: &str, commit: &str) -> App {
-        App::of(&Version {
+        let version = Version {
+            repo: 7,
             owner: owner.into(),
             name: "Art.App".into(),
             about: None,
@@ -126,43 +262,136 @@ mod tests {
             commit: commit.into(),
             day: "2025-10-15".into(),
             folder: String::new(),
-        })
+        };
+        App::of(&version, &[], &[format!("node/{commit}")])
+    }
+
+    // A home with one app in it that has saved something, and the page it was made from.
+    fn home(folder: &Path) -> (Home, PathBuf) {
+        let (home, page) = (Home::at(&folder.join("home")), folder.join("made"));
+        fs::create_dir(&page).unwrap();
+        fs::write(page.join("index.html"), "one").unwrap();
+        fs::write(page.join("old.js"), "").unwrap();
+        home.keep(&app("Me", "1"), &page).unwrap();
+        fs::create_dir(home.saves(&app("Me", "1"))).unwrap();
+        fs::write(home.saves(&app("Me", "1")).join("drawing"), "mine").unwrap();
+        (home, page)
+    }
+
+    fn drawing(home: &Home) -> Option<String> {
+        fs::read_to_string(home.saves(&app("Me", "1")).join("drawing")).ok()
     }
 
     #[test]
     fn a_new_version_leaves_the_saves_alone() {
         let folder = tempfile::tempdir().unwrap();
-        let home = Home::at(&folder.path().join("home"));
-        assert_eq!(home.all().unwrap(), []);
-        let page = folder.path().join("made");
-        fs::create_dir(&page).unwrap();
-        assert!(home.keep(&app("Me", "1"), &page).is_err());
-        fs::write(page.join("index.html"), "one").unwrap();
-        fs::write(page.join("old.js"), "").unwrap();
+        let (home, page) = home(folder.path());
         let one = app("Me", "1");
-        home.keep(&one, &page).unwrap();
-        fs::create_dir(home.saves(&one)).unwrap();
-        fs::write(home.saves(&one).join("drawing"), "mine").unwrap();
         fs::write(page.join("index.html"), "two").unwrap();
         fs::remove_file(page.join("old.js")).unwrap();
         home.keep(&app("Me", "2"), &page).unwrap();
         assert_eq!(fs::read_to_string(home.page(&one).join("index.html")).unwrap(), "two");
         assert!(!home.page(&one).join("old.js").exists());
-        assert_eq!(fs::read_to_string(home.saves(&one).join("drawing")).unwrap(), "mine");
+        assert_eq!(drawing(&home).unwrap(), "mine");
+        assert_eq!(home.all().unwrap(), [app("Me", "2")]);
+        // One that isn't whole doesn't take the place of one that is.
+        fs::remove_file(page.join("index.html")).unwrap();
+        assert!(home.keep(&app("Me", "3"), &page).is_err());
+        assert!(home.is_there(&one));
         assert_eq!(home.all().unwrap(), [app("Me", "2")]);
     }
 
     #[test]
     fn an_app_is_found_by_name() {
         let folder = tempfile::tempdir().unwrap();
-        let home = Home::at(folder.path());
-        let page = folder.path().join("made");
-        fs::create_dir(&page).unwrap();
-        fs::write(page.join("index.html"), "").unwrap();
-        home.keep(&app("Me", "1"), &page).unwrap();
+        let (home, page) = home(folder.path());
         assert_eq!(home.find_app("art.app").unwrap().id, "me-art-app");
         home.keep(&app("You", "1"), &page).unwrap();
         assert!(home.find_app("art.app").is_err() && home.find_app("other").is_err());
         assert_eq!(home.find_app("you-art-app").unwrap().owner, "You");
+    }
+
+    #[test]
+    fn removing_keeps_the_saves_until_told_otherwise() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, page) = home(folder.path());
+        let one = app("Me", "1");
+        home.remove(&one, false).unwrap();
+        assert!(!home.is_there(&one) && !home.page(&one).exists());
+        assert_eq!(drawing(&home).unwrap(), "mine");
+        // Added again, it finds them back.
+        home.keep(&one, &page).unwrap();
+        assert!(home.is_there(&one) && home.has_saved(&one));
+        home.remove(&one, true).unwrap();
+        assert_eq!(home.all().unwrap(), []);
+        assert_eq!(fs::read_dir(home.apps()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn nothing_is_lost_when_something_still_has_it_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, _) = home(folder.path());
+        let one = app("Me", "1");
+        let held = File::open(home.saves(&one).join("drawing")).unwrap();
+        assert!(home.remove(&one, true).is_err());
+        assert!(home.is_there(&one));
+        drop(held);
+        assert_eq!(drawing(&home).unwrap(), "mine");
+    }
+
+    #[test]
+    fn an_open_app_is_not_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, _) = home(folder.path());
+        let one = app("Me", "1");
+        let windows = (home.while_open(&one).unwrap(), home.while_open(&one).unwrap());
+        assert!(home.while_closed(&one).unwrap_err().to_string().contains("is open"));
+        drop(windows);
+        let changing = home.while_closed(&one).unwrap();
+        assert!(home.while_open(&one).is_err());
+        assert!(home.while_open(&app("You", "1")).is_ok());
+        drop(changing);
+        assert!(home.while_open(&one).is_ok());
+    }
+
+    #[test]
+    fn only_tools_that_nobody_uses_go() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, page) = home(folder.path());
+        let nodes = |versions: &[&str]| versions.iter().for_each(|one| fs::create_dir_all(home.tool("node", one)).unwrap());
+        let left = || {
+            let mut left: Vec<_> = ["1", "2", "3"].into_iter().filter(|one| home.tool("node", one).exists()).collect();
+            left.sort();
+            left
+        };
+        home.keep(&app("You", "2"), &page).unwrap();
+        nodes(&["1", "2", "3"]);
+        home.keep(&App { tools: None, ..app("They", "3") }, &page).unwrap();
+        home.tidy().unwrap();
+        assert_eq!(left(), ["1", "2", "3"]);
+        home.remove(&app("They", "3"), true).unwrap();
+        home.tidy().unwrap();
+        assert_eq!(left(), ["1", "2"]);
+        home.remove(&app("Me", "1"), false).unwrap();
+        home.tidy().unwrap();
+        assert_eq!(left(), ["2"]);
+        home.remove(&app("You", "2"), true).unwrap();
+        home.tidy().unwrap();
+        assert!(!home.tools().exists());
+        assert_eq!(drawing(&home).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_folder_that_says_it_is_another_app_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, _) = home(folder.path());
+        let about = home.apps().join("me-art-app/app.json");
+        let text = fs::read_to_string(&about).unwrap();
+        fs::write(&about, text.replace("me-art-app", "../made")).unwrap();
+        assert!(home.find_app("art.app").is_err());
+        // From before some of it was written down.
+        let old = r#"{"id":"me-art-app","name":"Art.App","owner":"Me","commit":"1","day":"","folder":""}"#;
+        fs::write(&about, old).unwrap();
+        assert_eq!(home.find_app("art.app").unwrap().tools, None);
     }
 }

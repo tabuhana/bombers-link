@@ -3,18 +3,12 @@ use std::io::{self, Write};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use link::address;
-use link::apps::App;
-use link::build::build;
-use link::check::{Check, check};
-use link::files::Files;
-use link::gather::gather;
+use link::check::check;
 use link::get::{GitHub, Got};
 use link::home::Home;
-use link::kind::Kind;
 use link::known::KnownList;
-use link::look::{Look, What, look};
-use link::node::NodeSite;
-use link::scanner::Scan;
+use link::look::look;
+use link::steps::{Link, Talk};
 
 /// Turns a GitHub repo into an app that opens in Bombers
 #[derive(Parser)]
@@ -46,9 +40,22 @@ enum Command {
         /// Its name
         name: String,
     },
+    /// Get the newest version of an app, with the same checks and the same question. What it saved stays
+    Update {
+        /// Its name
+        name: String,
+    },
+    /// Remove an app. It asks what to do with what the app saved
+    Remove {
+        /// Its name
+        name: String,
+    },
     /// The apps that were added
     List,
 }
+
+// Switched off until the user has said yes to it.
+const MAY_SAVE_FILES: bool = false;
 
 fn main() -> Result<()> {
     match Args::parse().command {
@@ -58,67 +65,57 @@ fn main() -> Result<()> {
             println!("Only its files were read. Nothing in it has run, and it hasn't been checked for anything harmful.");
         }
         Command::Check { link } => {
-            checked(&link)?;
+            let got = get(&link)?;
+            println!("{got}\nLooking up its packages and scanning its files...\n");
+            let (look, check) = check(&got.files(), &got.version.folder, &KnownList::default())?;
+            println!("{look}\n{check}");
             println!("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.");
         }
-        Command::Add { link } => {
-            let (got, look, check) = checked(&link)?;
-            if check.is_harmful() {
-                bail!("something in it is known to do harm, so nothing more was downloaded");
-            }
-            let What::Known(what) = look.what else { bail!("Link doesn't know what this is, so it can't tell what it needs") };
-            let Some(("Node", asked)) = &what.needs.language else { bail!("Link can only get what a Node project needs so far") };
-            let (home, site) = (Home::find()?, NodeSite::default());
-            let version = site.pick(asked.as_deref())?;
-            println!("Getting Node {version}...");
-            let node = site.get(&version, &home)?;
-            println!("Getting its packages and scanning them. This can take minutes...\n");
-            let folder = &what.part.folder;
-            let gathered = gather(&Files::open(&got.files())?, folder, &node, &home)?;
-            println!("{gathered}");
-            if matches!(gathered.scan, Scan::Found(_)) {
-                bail!("something in its packages is known to do harm, so it wasn't built");
-            }
-            println!("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.\n");
-            if what.part.kind != Kind::Page && what.part.kind != Kind::Game {
-                bail!("Link can only build projects that become a page so far");
-            }
-            print!("Build it in a closed box, without internet and without your files? Type yes: ");
-            io::stdout().flush()?;
-            if io::stdin().lines().next().transpose()?.is_none_or(|said| said.trim().to_lowercase() != "yes") {
-                println!("\nNot built, and nothing of it is kept.");
-                return Ok(());
-            }
-            println!("\nBuilding {}...", got.version.name);
-            let app = App::of(&got.version);
-            let built = build(&got.files(), folder, gathered, &node, &home, &app.box_name())?;
-            home.keep(&app, &built.page)?;
-            println!("It's ready. Open it with: bombers-link open {}", app.name);
-        }
+        Command::Add { link } => Link::find()?.add(&link, &mut Typed)?,
+        Command::Update { name } => Link::find()?.update(&name, &mut Typed)?,
+        Command::Remove { name } => Link::find()?.remove(&name, &mut Typed)?,
         Command::Open { name } => {
             let home = Home::find()?;
             let app = home.find_app(&name)?;
-            window::show(&window::App { title: &app.name, page: &home.page(&app), saves: &home.saves(&app) })?;
+            let _open = home.while_open(&app)?;
+            if !home.is_there(&app) {
+                bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
+            }
+            window::show(&window::App {
+                title: &app.name,
+                page: &home.page(&app),
+                saves: &home.saves(&app),
+                may_save_files: MAY_SAVE_FILES,
+            })?;
         }
         Command::List => {
-            let all = Home::find()?.all()?;
+            let home = Home::find()?;
+            let all = home.all()?;
             if all.is_empty() {
                 println!("No apps yet. Add one with: bombers-link add <link>");
             }
             for app in all {
-                println!("{} by {}, the version from {}", app.name, app.owner, app.day);
+                let now = if home.is_there(&app) { "the version from" } else { "removed, what it saved is kept, from" };
+                println!("{} by {}, {now} {}", app.name, app.owner, app.day);
             }
         }
     }
     Ok(())
 }
 
-fn checked(link: &str) -> Result<(Got, Look, Check)> {
-    let got = get(link)?;
-    println!("{got}\nLooking up its packages and scanning its files...\n");
-    let (look, check) = check(&got.files(), &got.version.folder, &KnownList::default())?;
-    println!("{look}\n{check}");
-    Ok((got, look, check))
+// In the window this was typed in.
+struct Typed;
+
+impl Talk for Typed {
+    fn say(&mut self, text: &str) {
+        println!("{text}");
+    }
+
+    fn ask(&mut self, question: &str) -> Result<String> {
+        print!("{question}");
+        io::stdout().flush()?;
+        Ok(io::stdin().lines().next().transpose()?.unwrap_or_default())
+    }
 }
 
 fn get(link: &str) -> Result<Got> {
