@@ -56,6 +56,108 @@ const attempt = async (name, act) => { try { said.push(`${name}=${await Promise.
 })();
 </script>"#;
 
+thread_local! {
+    static OTHER: Cell<Option<ICoreWebView2Controller>> = const { Cell::new(None) };
+}
+// The programs whose windows may not show, and what showed anyway.
+static OURS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// With nothing shut, the web view would open the window that the page asks for on the screen. It gets one that is never
+// shown instead, and the page can't tell.
+pub unsafe fn stay_unseen(environment: &ICoreWebView2Environment, view: &ICoreWebView2, window: HWND, shut: bool) -> Result<()> {
+    let mut browser = 0;
+    unsafe {
+        view.BrowserProcessId(&mut browser)?;
+        OURS.lock().unwrap().push(browser);
+        if shut {
+            return Ok(());
+        }
+        let environment = environment.clone();
+        view.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, asked| {
+                let Some(asked) = asked else { return Ok(()) };
+                // Said first, so that nothing shows when the rest fails.
+                asked.SetHandled(true)?;
+                let later = asked.GetDeferral()?;
+                environment.CreateCoreWebView2Controller(
+                    window,
+                    &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |_, made| {
+                        if let Some(made) = made {
+                            asked.SetNewWindow(&made.CoreWebView2()?)?;
+                            OTHER.set(Some(made));
+                        }
+                        later.Complete()
+                    })),
+                )
+            })),
+            &mut 0,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn close_other() -> Result<()> {
+    // SAFETY: it was made on this thread and is still open.
+    OTHER.take().map_or(Ok(()), |other| unsafe { Ok(other.Close()?) })
+}
+
+unsafe extern "system" fn note(window: HWND, _: LPARAM) -> BOOL {
+    let (mut program, mut name) = (0, [0; 200]);
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut program));
+        if IsWindowVisible(window).as_bool() && OURS.lock().unwrap().contains(&program) {
+            // The usual way to ask waits for the window's own thread.
+            let long = InternalGetWindowText(window, &mut name) as usize;
+            let name = String::from_utf16_lossy(&name[..long]);
+            let mut shown = SHOWN.lock().unwrap();
+            if !shown.contains(&name) {
+                shown.push(name);
+            }
+        }
+    }
+    true.into()
+}
+
+// Looks all the time for a window of ours that shows.
+fn look_out() {
+    OURS.lock().unwrap().push(std::process::id());
+    thread::spawn(|| {
+        loop {
+            // SAFETY: `note` keeps nothing that Windows hands it.
+            let _ = unsafe { EnumWindows(Some(note), LPARAM(0)) };
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+// One that counts as shown, but lies outside every screen: the look-out has to see it.
+fn is_seen_by_it() {
+    let title = w!("outside the screen");
+    let no = Default::default();
+    // SAFETY: the window is made and taken away here.
+    unsafe {
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            title,
+            WS_POPUP | WS_VISIBLE,
+            -32000,
+            -32000,
+            1,
+            1,
+            None,
+            None,
+            None,
+            no,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        DestroyWindow(window).unwrap();
+    }
+    assert_eq!(std::mem::take(&mut *SHOWN.lock().unwrap()), ["outside the screen"]);
+}
+
 struct Door {
     port: u16,
     talk: u16,
@@ -106,6 +208,8 @@ fn tries(door: &Door, shut: bool) -> tempfile::TempDir {
 // One test, because Windows wants all of a web view on one thread and the two would share a window.
 #[test]
 fn nothing_gets_out_and_saves_stay() {
+    look_out();
+    is_seen_by_it();
     let open = door();
     let saves = tempfile::tempdir().unwrap();
     let app = |page: &tempfile::TempDir, saves: &Path, shut| {
@@ -143,4 +247,5 @@ fn nothing_gets_out_and_saves_stay() {
     assert_eq!(got, BTreeSet::new());
     assert_eq!(first, "done own=mine window=no code=yes gone=404 file=no camera=no clipboard=no times=1");
     assert_eq!(second, first.replace("times=1", "times=2").replace("own=mine", "own=new"));
+    assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
 }

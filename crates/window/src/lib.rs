@@ -94,6 +94,7 @@ fn run(app: &App, way: &Way) -> Result<String> {
         if !way.is_seen() {
             // So that a page that never gets done can't keep a check waiting.
             SetTimer(Some(window), 1, 20_000, None);
+            tests::stay_unseen(&environment, &view, window, way.is_shut())?;
             view.add_DocumentTitleChanged(
                 &DocumentTitleChangedEventHandler::create(Box::new(|view, _| {
                     if view.is_some_and(|view| title(&view).starts_with("done")) {
@@ -118,6 +119,8 @@ fn run(app: &App, way: &Way) -> Result<String> {
         let said = title(&view);
         // Closing it is what makes it write the last saves down.
         VIEW.take();
+        #[cfg(test)]
+        tests::close_other()?;
         controller.Close()?;
         if IsWindow(Some(window)).as_bool() {
             DestroyWindow(window)?;
