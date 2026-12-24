@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::Threading::GetCurrentProcess;
+
 use super::*;
 
 const TRIES: &str = r#"<!doctype html><title>start</title><body><script>
@@ -119,6 +122,20 @@ unsafe extern "system" fn note(window: HWND, _: LPARAM) -> BOOL {
     true.into()
 }
 
+// Whatever this starts ends with it, also when it breaks off halfway: Windows sees to that when the job is let go, and
+// that happens as soon as this program is gone.
+fn end_together() {
+    // SAFETY: the limits are what Windows expects for this kind, and the job is left open on purpose.
+    unsafe {
+        let job = CreateJobObjectW(None, None).unwrap();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = size_of_val(&limits) as u32;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size).unwrap();
+        AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
+    }
+}
+
 // Looks all the time for a window of ours that shows.
 fn look_out() {
     OURS.lock().unwrap().push(std::process::id());
@@ -208,6 +225,7 @@ fn tries(door: &Door, shut: bool) -> tempfile::TempDir {
 // One test, because Windows wants all of a web view on one thread and the two would share a window.
 #[test]
 fn nothing_gets_out_and_saves_stay() {
+    end_together();
     look_out();
     is_seen_by_it();
     let open = door();
