@@ -9,6 +9,7 @@ use link::home::Home;
 use link::known::KnownList;
 use link::look::look;
 use link::steps::{Link, Talk};
+use link::theme::Themes;
 
 /// Turns a GitHub repo into an app that opens in Bombers
 #[derive(Parser)]
@@ -91,12 +92,16 @@ fn main() -> Result<()> {
         Command::List => {
             let home = Home::find()?;
             let all = home.all()?;
-            if all.is_empty() {
+            let themes = Themes::find()?.all()?;
+            if all.is_empty() && themes.is_empty() {
                 println!("No apps yet. Add one with: bombers-link add <link>");
             }
             for app in all {
                 let now = if home.is_there(&app) { "the version from" } else { "removed, what it saved is kept, from" };
                 println!("{} by {}, {now} {}", app.name, app.owner, app.day);
+            }
+            for theme in themes {
+                println!("{} by {}, a theme, the version from {}", theme.id, theme.owner, theme.day);
             }
         }
     }

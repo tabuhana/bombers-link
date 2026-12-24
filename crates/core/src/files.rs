@@ -102,6 +102,10 @@ impl Files {
         small.then(|| fs::read(&path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())).flatten()
     }
 
+    pub fn bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.has(name).then(|| fs::read(self.path(name)).ok()).flatten()
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         name.split('/').fold(self.root.clone(), |path, step| path.join(step))
     }

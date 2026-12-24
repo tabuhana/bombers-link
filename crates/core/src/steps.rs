@@ -16,6 +16,7 @@ use crate::known::KnownList;
 use crate::look::What;
 use crate::node::NodeSite;
 use crate::scanner::Scan;
+use crate::theme::{self, Themes};
 
 pub trait Talk {
     fn say(&mut self, text: &str);
@@ -27,11 +28,18 @@ pub struct Link {
     pub known: KnownList,
     pub node: NodeSite,
     pub home: Home,
+    pub themes: Themes,
 }
 
 impl Link {
     pub fn find() -> Result<Self> {
-        Ok(Self { github: GitHub::default(), known: KnownList::default(), node: NodeSite::default(), home: Home::find()? })
+        Ok(Self {
+            github: GitHub::default(),
+            known: KnownList::default(),
+            node: NodeSite::default(),
+            home: Home::find()?,
+            themes: Themes::find()?,
+        })
     }
 
     pub fn add(&self, link: &str, talk: &mut dyn Talk) -> Result<()> {
@@ -41,6 +49,9 @@ impl Link {
 
     pub fn update(&self, name: &str, talk: &mut dyn Talk) -> Result<()> {
         let _busy = self.home.while_busy()?;
+        if let Some(theme) = self.themes.find_theme(name)? {
+            return self.make(&theme.address(), Some(theme), talk);
+        }
         let app = self.home.find_app(name)?;
         if !self.home.is_there(&app) {
             bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
@@ -54,7 +65,8 @@ impl Link {
         let version = self.github.find(address)?;
         if let Some(now) = &now {
             if now.commit == version.commit {
-                talk.say(&format!("{} is already the newest version, from {}.", now.name, now.day));
+                let name = if self.themes.all()?.contains(now) { &now.id } else { &now.name };
+                talk.say(&format!("{name} is already the newest version, from {}.", now.day));
                 return Ok(());
             }
             if now.repo != 0 && now.repo != version.repo {
@@ -79,10 +91,24 @@ impl Link {
         talk.say(&format!("{got}\nLooking up its packages and scanning its files...\n"));
         let (look, check) = check(&got.files(), &got.version.folder, &self.known)?;
         talk.say(&format!("{look}\n{check}"));
+        app.licence = look.licence.map(String::from);
         if check.is_harmful() {
             bail!("something in it is known to do harm, so nothing more was downloaded");
         }
         let What::Known(what) = look.what else { bail!("Link doesn't know what this is, so it can't tell what it needs") };
+        let was_theme = match &now {
+            Some(now) => Some(self.themes.all()?.contains(now)),
+            None => None,
+        };
+        if was_theme.is_some_and(|was| was != (what.part.kind == Kind::Theme)) {
+            bail!("it was a theme and now it is an app, or the other way round, so nothing was changed");
+        }
+        if what.part.kind == Kind::Theme {
+            if now.is_none() {
+                app.id = theme::id(&app.owner, &app.name, &what.part.folder);
+            }
+            return self.dress(app, &Files::open(&got.files())?, &what.part.folder, talk);
+        }
         let Some(("Node", asked)) = &what.needs.language else { bail!("Link can only get what a Node project needs so far") };
         if what.part.kind != Kind::Page && what.part.kind != Kind::Game {
             bail!("Link can only build projects that become a page so far");
@@ -131,8 +157,43 @@ impl Link {
         Ok(())
     }
 
+    // Nothing in a theme ever runs, so there is nothing to say yes to.
+    fn dress(&self, mut app: App, files: &Files, folder: &str, talk: &mut dyn Talk) -> Result<()> {
+        app.tools = None;
+        let theme = theme::read(files, folder)?;
+        self.themes.put(&app, &theme)?;
+        talk.say(&format!("Taken: {} colours and {} pictures. Nothing else in it was used.", theme.count, theme.pictures));
+        if theme.videos > 0 {
+            talk.say(&format!("Left out: {} short videos, which Bombers can't show yet.", theme.videos));
+        }
+        if !theme.broken.is_empty() {
+            talk.say(&format!("Left out, because they can't be opened as pictures: {}", theme.broken.join(", ")));
+        }
+        talk.say(match theme.has_licence {
+            true => "Its licence is kept with it.",
+            false => "It has no licence, so its maker hasn't said that you may pass it on.",
+        });
+        if theme.pictures > 0 {
+            talk.say(match theme.has_credits {
+                true => "What its maker says about where the pictures are from is kept in credits.md.",
+                false => "Its maker doesn't say where the pictures are from, so they may be somebody else's.",
+            });
+        }
+        talk.say(&format!("It's in Bombers as {}.", app.id));
+        Ok(())
+    }
+
     pub fn remove(&self, name: &str, talk: &mut dyn Talk) -> Result<()> {
         let _busy = self.home.while_busy()?;
+        if let Some(theme) = self.themes.find_theme(name)? {
+            if !is(&talk.ask(&format!("Remove the theme {}? Type yes: ", theme.id))?, "yes") {
+                talk.say("Nothing was removed.");
+                return Ok(());
+            }
+            self.themes.remove(&theme)?;
+            talk.say(&format!("The theme {} is gone.", theme.id));
+            return Ok(());
+        }
         let app = self.home.find_app(name)?;
         let _closed = self.home.while_closed(&app)?;
         let (name, there, saved) = (&app.name, self.home.is_there(&app), self.home.has_saved(&app));

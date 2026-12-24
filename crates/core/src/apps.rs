@@ -13,6 +13,7 @@ use crate::address::Address;
 use crate::build::copy;
 use crate::get::Version;
 use crate::home::Home;
+use crate::theme::is_licence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct App {
@@ -33,6 +34,8 @@ pub struct App {
     // Such as `node/16.20.2`. Apps from before this was written down don't say.
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub licence: Option<String>,
 }
 
 impl App {
@@ -52,6 +55,7 @@ impl App {
             repo: version.repo,
             rest: rest.into(),
             tools: Some(tools.into()),
+            licence: None,
         }
     }
 
@@ -144,9 +148,7 @@ impl Home {
         clear(&to)?;
         for entry in fs::read_dir(repo)? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            let is_one = ["license", "licence", "unlicense", "copying", "notice"].iter().any(|start| name.starts_with(start));
-            if is_one && entry.file_type()?.is_file() {
+            if is_licence(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_file() {
                 fs::create_dir_all(&to)?;
                 fs::copy(entry.path(), to.join(entry.file_name()))?;
             }
@@ -241,7 +243,7 @@ fn aside(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-fn clear(folder: &Path) -> Result<()> {
+pub fn clear(folder: &Path) -> Result<()> {
     if folder.exists() {
         fs::remove_dir_all(folder).with_context(|| format!("{} couldn't be taken away", folder.display()))?;
     }

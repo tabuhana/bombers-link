@@ -23,6 +23,7 @@ pub mod scanner;
 pub mod script;
 pub mod sites;
 pub mod steps;
+pub mod theme;
 pub mod unpack;
 pub mod web;
 pub mod words;

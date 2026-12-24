@@ -47,6 +47,20 @@ fn github(path: &str, _: &str) -> (u16, Vec<u8>) {
                 format!(r#"{{"id":{repo},"name":"Toy","owner":{{"login":"Me"}},"archived":false,"default_branch":"main"}}"#);
             (200, said.into())
         }
+        "/repos/Me/omarchy-dusk-theme" => {
+            let said = r#"{"id":9,"name":"omarchy-dusk-theme","owner":{"login":"Me"},"archived":false,"default_branch":"main"}"#;
+            (200, said.into())
+        }
+        "/repos/Me/omarchy-dusk-theme/commits?per_page=1&sha=main" => github("/repos/Me/Toy/commits?per_page=1&sha=main", ""),
+        path if path == format!("/Me/omarchy-dusk-theme/zip/{sha}") => {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let colours = format!("background = '#00000{version}'\nforeground = '#ffffff'");
+            for (name, text) in [("colors.toml", colours.as_str()), ("install.sh", "echo")] {
+                zip.start_file(format!("dusk/{name}"), SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            (200, zip.finish().unwrap().into_inner())
+        }
         "/repos/Me/Toy/commits?per_page=1&sha=main" => {
             (200, format!(r#"[{{"sha":"{sha}","commit":{{"committer":{{"date":"2026-01-0{version}T00:00:00Z"}}}}}}]"#).into())
         }
@@ -84,6 +98,7 @@ fn link(folder: &Path) -> Link {
         known: KnownList::pretend(&pretend(|_, _| (200, br#"{"results":[]}"#.to_vec()))),
         node: NodeSite::pretend(&pretend(node)),
         home: Home::at(folder),
+        themes: Themes::at(&folder.join("themes")),
     }
 }
 
@@ -164,6 +179,31 @@ fn removing_asks_about_the_saves() {
     assert_eq!(drawing(&link), "mine");
     assert!(remove("delete").contains("so is what it saved"));
     assert!(link.home.find_app("toy").is_err());
+}
+
+// Nobody is asked before it is added, because nothing in it runs.
+#[test]
+fn a_theme_goes_to_bombers_and_is_never_built() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    let mut person = Person::default();
+    set(1, 7);
+    link.add("Me/omarchy-dusk-theme", &mut person).unwrap();
+    assert!(person.heard.contains("in Bombers as dusk"), "{}", person.heard);
+    set(2, 7);
+    link.update("dusk", &mut person).unwrap();
+    let own = folder.path().join("themes/dusk");
+    let colours = fs::read_to_string(own.join("colors.toml")).unwrap();
+    assert_eq!(colours, "background = \"#000002\"\nforeground = \"#ffffff\"\n");
+    assert!(!own.join("install.sh").exists() && link.home.all().unwrap().is_empty());
+    link.update("dusk", &mut person).unwrap();
+    assert!(person.heard.contains("dusk is already the newest"));
+    person.answers = vec!["no", "yes"];
+    link.remove("dusk", &mut person).unwrap();
+    assert!(own.exists());
+    link.remove("dusk", &mut person).unwrap();
+    assert!(!own.exists());
 }
 
 // Builds for real in the box, with the Node in Link's own folder, or it says that there is none. It takes half a minute:
