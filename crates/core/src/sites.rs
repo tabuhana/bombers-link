@@ -32,6 +32,11 @@ pub fn find(code: &Code) -> Vec<Site> {
                 continue;
             }
             let at = address.get(0).map_or(0, |found| found.start());
+            // Part of a longer address, as in a link to an archived page.
+            let word = line.line[..at].rsplit(|c: char| c.is_whitespace() || "\"'`<>()".contains(c)).next();
+            if word.is_some_and(|word| word.contains("://")) {
+                continue;
+            }
             let (used, linked) = sites.entry(name).or_default();
             note(if is_a_link(&line, at) { linked } else { used }, &line);
         }
@@ -73,13 +78,13 @@ mod tests {
             (
                 "src/a.jsx",
                 "<a\n  target=\"_blank\"\n  href=\"https://friend.org/x\">hi</a>\n<A href={'https://both.io'} />\nfetch(`https://both.io/count`)\n\
-                 new WebSocket('wss://live.both.io:80')\n// https://comment.com\nfetch(`https://${host}/x`)\nconst dev = 'http://localhost:3000' + 'https://api.example.com'",
+                 new WebSocket('wss://live.both.io:80')\n// https://comment.com\nfetch(`https://${host}/x`)\nconst dev = 'http://localhost:3000' + 'https://api.example.com'\nconst old = 'https://both.io/web/2020/https://kept.com/x'",
             ),
         ]);
         let sites = find(&Code::read(&files, &[""]));
         let of = |only| sites.iter().filter(|site| site.only_a_link == only).map(|site| site.name.as_str()).collect::<Vec<_>>();
         assert_eq!(of(false), ["both.io", "buttons.com", "live.both.io"]);
         assert_eq!(of(true), ["friend.org", "mine.com"]);
-        assert_eq!(sites[0].seen, Seen { file: "src/a.jsx".into(), line: 5, more: 0 });
+        assert_eq!(sites[0].seen, Seen { file: "src/a.jsx".into(), line: 5, more: 1 });
     }
 }
