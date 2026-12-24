@@ -232,8 +232,8 @@ impl Home {
     }
 }
 
-// The web view can take a moment to let go of an app's files after its window has closed.
-fn aside(from: &Path, to: &Path) -> io::Result<()> {
+// Another program can take a moment to let go of a file, such as the web view after its window has closed.
+pub fn aside(from: &Path, to: &Path) -> io::Result<()> {
     for _ in 0..20 {
         if fs::rename(from, to).is_ok() {
             return Ok(());

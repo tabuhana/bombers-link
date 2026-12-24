@@ -105,7 +105,7 @@ impl Link {
         }
         if what.part.kind == Kind::Theme {
             if now.is_none() {
-                app.id = theme::id(&app.owner, &app.name, &what.part.folder);
+                app.id = self.themes.id(&app, &what.part.folder)?;
             }
             return self.dress(app, &Files::open(&got.files())?, &what.part.folder, talk);
         }
@@ -179,7 +179,7 @@ impl Link {
                 false => "Its maker doesn't say where the pictures are from, so they may be somebody else's.",
             });
         }
-        talk.say(&format!("It's in Bombers as {}.", app.id));
+        talk.say(&format!("It's in Bombers as {}. Bombers uses its colours, and doesn't show its pictures yet.", app.id));
         Ok(())
     }
 

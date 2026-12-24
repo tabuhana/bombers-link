@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use image::{ImageFormat, ImageReader, Limits};
 use regex::Regex;
 
-use crate::apps::{App, clear};
+use crate::apps::{App, aside, clear};
 use crate::files::{Files, join};
 
 const ABOUT: &str = "link.toml";
@@ -22,7 +22,7 @@ const MOST_WIDE: u32 = 16_000;
 // What one picture may take once it is unpacked. A small file can hold an enormous one.
 const MOST_BYTES: u64 = 600_000_000;
 
-// Omarchy's own, which Bombers comes with. A folder with one of these names would take its place.
+// What Bombers comes with. A folder with one of these names would take its place.
 const COMES_WITH: [&str; 27] = [
     "happy-mask",
     "glass",
@@ -121,6 +121,7 @@ pub fn read(files: &Files, folder: &str) -> Result<Theme> {
         theme.has_licence = true;
         theme.files.extend(files.bytes(name).map(|bytes| (name.clone(), bytes)));
     }
+    theme.files.extend(made_of(files, folder).map(|text| ("happy-mask.toml".into(), text.into_bytes())));
     let credits = credits(files, folder);
     if !credits.is_empty() {
         theme.has_credits = true;
@@ -196,7 +197,7 @@ fn colours(files: &Files, folder: &str) -> Result<((&'static str, String), usize
         }
     }
     if let Some(all) = table("alacritty.toml") {
-        let (mut text, mut count, mut primary) = (String::new(), 0, 0);
+        let (mut text, mut count, mut on, mut ink) = (String::new(), 0, false, false);
         for (group, colours) in all.get("colors").and_then(|colours| colours.as_table()).into_iter().flatten() {
             let Some(colours) = colours.as_table().filter(|_| NAME.is_match(group)) else { continue };
             let kept: Vec<_> = colours
@@ -209,18 +210,38 @@ fn colours(files: &Files, folder: &str) -> Result<((&'static str, String), usize
                 text.extend(kept.iter().map(|(name, value)| format!("{name} = \"{value}\"\n")));
             }
             count += kept.len();
-            let needed = |name: &str| group == "primary" && matches!(name, "background" | "foreground");
-            primary += kept.iter().filter(|(name, _)| needed(name)).count();
+            let has = |wanted: &str| kept.iter().any(|(name, _)| name.as_str() == wanted);
+            on |= (group == "primary" && has("background")) || (group == "normal" && has("black"));
+            ink |= (group == "primary" && has("foreground")) || (group == "normal" && has("white"));
         }
-        if primary == 2 {
+        if on && ink {
             return Ok((("alacritty.toml", text), count));
         }
     }
     bail!("it looks like a theme, and its colours can't be read")
 }
 
-// Such as `osaka-jade`, the way Omarchy takes it from the name of the repo.
-pub fn id(owner: &str, repo: &str, folder: &str) -> String {
+// What the theme says items are made of, if it does. Bombers' own file, so no Omarchy theme has one by itself.
+fn made_of(files: &Files, folder: &str) -> Option<String> {
+    let all: toml::Table = files.read(&join(folder, "happy-mask.toml"))?.parse().ok()?;
+    let made = all.get("made")?.as_str().filter(|made| NAME.is_match(made))?;
+    let mut text = format!("made = \"{made}\"\n");
+    for name in ["glass", "frost"] {
+        let number = all.get(name).and_then(|value| value.as_float().or(value.as_integer().map(|whole| whole as f64)));
+        if let Some(number) = number.filter(|number| (0.0..=100.0).contains(number)) {
+            text += &format!("{name} = {number}\n");
+        }
+    }
+    Some(text)
+}
+
+// The way Bombers names a folder, so that two that it takes for the same one are the same here too.
+fn typed(name: &str) -> String {
+    name.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join("-")
+}
+
+// Such as `osaka-jade`, the way Omarchy takes it from the name of the repo, and one with the owner's name in front.
+fn ids(owner: &str, repo: &str, folder: &str) -> [String; 2] {
     let plain = |name: &str| {
         let name: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         name.split('-').filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
@@ -228,7 +249,7 @@ pub fn id(owner: &str, repo: &str, folder: &str) -> String {
     let name = plain(folder.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(repo));
     let short = name.strip_prefix("omarchy-").unwrap_or(&name);
     let short = short.strip_suffix("-theme").unwrap_or(short);
-    if COMES_WITH.contains(&short) || short.is_empty() { format!("{}-{short}", plain(owner)) } else { short.into() }
+    [short.into(), format!("{}-{short}", plain(owner))]
 }
 
 // Bombers' own folder of themes. It is watched, and shows a new one by itself.
@@ -277,6 +298,24 @@ impl Themes {
         Ok(self.all()?.into_iter().find(|theme| theme.id == wanted || theme.name.to_lowercase() == wanted))
     }
 
+    // The short name, or the one with the owner in front when Bombers or the person already has something called that.
+    pub fn id(&self, app: &App, folder: &str) -> Result<String> {
+        let ids = ids(&app.owner, &app.name, folder);
+        // One that is already there keeps its name.
+        if let Some(own) = self.all()?.into_iter().find(|one| one.repo == app.repo && one.folder == app.folder) {
+            return Ok(own.id);
+        }
+        let mut taken = Vec::new();
+        if self.folder.is_dir() {
+            for entry in fs::read_dir(&self.folder)? {
+                taken.push(typed(&entry?.file_name().to_string_lossy()));
+            }
+        }
+        let is_free = |id: &&String| !id.is_empty() && !COMES_WITH.contains(&id.as_str()) && !taken.contains(id);
+        let free = ids.iter().find(is_free).cloned();
+        free.with_context(|| format!("you already have other themes called {} and {}, so nothing was changed", ids[0], ids[1]))
+    }
+
     pub fn put(&self, about: &App, theme: &Theme) -> Result<()> {
         let place = self.folder.join(&about.id);
         if place.exists() && !self.all()?.iter().any(|one| one.id == about.id && one.repo == about.repo) {
@@ -296,10 +335,10 @@ impl Themes {
         let old = self.aside().join(format!("{}.old", about.id));
         clear(&old)?;
         if place.exists() {
-            fs::rename(&place, &old).context("the theme that was there couldn't be put aside")?;
+            aside(&place, &old).context("the theme that was there couldn't be put aside, and is still all there")?;
         }
-        if let Err(error) = fs::rename(&new, &place) {
-            let _ = fs::rename(&old, &place);
+        if let Err(error) = aside(&new, &place) {
+            let _ = aside(&old, &place);
             return Err(error).context("the theme couldn't be put in its place");
         }
         clear(&self.aside())
@@ -309,7 +348,7 @@ impl Themes {
         let gone = self.aside().join(&about.id);
         clear(&gone)?;
         fs::create_dir_all(self.aside())?;
-        fs::rename(self.folder.join(&about.id), &gone).context("the theme couldn't be removed, and is still all there")?;
+        aside(&self.folder.join(&about.id), &gone).context("the theme couldn't be removed, and is still all there")?;
         clear(&self.aside())
     }
 }
@@ -350,6 +389,7 @@ mod tests {
         let (folder, _) = project(&[
             ("colors.toml", COLOURS),
             ("neovim.lua", "os.execute('x')"),
+            ("happy-mask.toml", "made = 'glass'\nglass = 100\nfrost = 8.5\nrun = 'x'"),
             ("install.sh", "rm -rf /"),
             ("hyprland.conf", "exec = x"),
             ("LICENSE", "terms"),
@@ -372,8 +412,18 @@ mod tests {
         let put = Files::open(&home.path().join("themes/jade")).unwrap();
         assert_eq!(
             put.names(),
-            ["LICENSE", "backgrounds/1.png", "backgrounds/2.png", "colors.toml", "credits.md", "link.toml", "preview.png"]
+            [
+                "LICENSE",
+                "backgrounds/1.png",
+                "backgrounds/2.png",
+                "colors.toml",
+                "credits.md",
+                "happy-mask.toml",
+                "link.toml",
+                "preview.png"
+            ]
         );
+        assert_eq!(put.read("happy-mask.toml").unwrap(), "made = \"glass\"\nglass = 100\nfrost = 8.5\n");
         let credits = "From README.md:\n\n## Wallpapers\nBy someone\n\nFrom backgrounds/readme.md:\n\nmade by me\n\n";
         assert_eq!(put.read("credits.md").unwrap(), credits);
         let colours = "accent = \"0x509475ff\"\nbackground = \"#111c18\"\nforeground = \"#C1C497\"\nmode = \"dark\"\n";
@@ -420,8 +470,54 @@ mod tests {
 
     #[test]
     fn names_are_taken_the_way_omarchy_does() {
-        assert_eq!(id("Justikun", "omarchy-osaka-jade-theme", ""), "osaka-jade");
-        assert_eq!(id("Some.One", "omarchy-nord-theme", ""), "some-one-nord");
-        assert_eq!(id("a", "dots", "themes/My Dark"), "my-dark");
+        let home = tempfile::tempdir().unwrap();
+        let themes = Themes::at(home.path());
+        let id = |owner: &str, name: &str, folder: &str| {
+            themes.id(&App { owner: owner.into(), name: name.into(), folder: folder.into(), ..about(7) }, folder)
+        };
+        assert_eq!(id("Justikun", "omarchy-osaka-jade-theme", "").unwrap(), "osaka-jade");
+        assert_eq!(id("Some.One", "omarchy-nord-theme", "").unwrap(), "some-one-nord");
+        assert_eq!(id("a", "dots", "themes/My Dark").unwrap(), "my-dark");
+        // The person's own, written their way.
+        fs::create_dir(home.path().join("Osaka  Jade")).unwrap();
+        assert_eq!(id("Justikun", "omarchy-osaka-jade-theme", "").unwrap(), "justikun-osaka-jade");
+        let (_folder, files) = project(&[("colors.toml", COLOURS)]);
+        let own = App { id: "justikun-osaka-jade".into(), ..about(7) };
+        themes.put(&own, &read(&files, "").unwrap()).unwrap();
+        fs::remove_dir(home.path().join("Osaka  Jade")).unwrap();
+        assert_eq!(id("Justikun", "omarchy-osaka-jade-theme", "").unwrap(), "justikun-osaka-jade");
+        fs::create_dir(home.path().join("osaka-jade")).unwrap();
+        fs::remove_file(home.path().join("justikun-osaka-jade/link.toml")).unwrap();
+        assert!(id("Justikun", "omarchy-osaka-jade-theme", "").is_err());
+    }
+
+    #[test]
+    fn the_list_of_what_bombers_comes_with_is_right() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../brain/themes");
+        // Only on a PC that has Bombers' source beside this.
+        let Ok(inside) = fs::read_dir(folder) else { return };
+        let folders = inside.flatten().filter(|entry| entry.path().is_dir());
+        let mut there: Vec<_> = folders.map(|entry| entry.file_name().into_string().unwrap()).collect();
+        there.sort();
+        let mut known = COMES_WITH;
+        known.sort();
+        assert_eq!(there, known);
+    }
+
+    #[test]
+    fn it_waits_for_a_file_that_is_being_read() {
+        let (_folder, files) = project(&[("colors.toml", COLOURS)]);
+        let theme = read(&files, "").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let themes = Themes::at(&home.path().join("themes"));
+        themes.put(&about(7), &theme).unwrap();
+        let held = fs::File::open(home.path().join("themes/jade/colors.toml")).unwrap();
+        let reading = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(600));
+            drop(held);
+        });
+        themes.put(&App { commit: "2".into(), ..about(7) }, &theme).unwrap();
+        reading.join().unwrap();
+        assert_eq!(themes.all().unwrap()[0].commit, "2");
     }
 }
