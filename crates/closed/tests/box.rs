@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -43,9 +43,8 @@ fn run(place: &Place, name: &str, args: &[OsString], longest: u64) -> (Ended, St
         reads: &[],
         env: &[("SystemRoot".into(), system())],
         says: File::create(&says).unwrap(),
-        longest: Duration::from_secs(longest),
     }
-    .run()
+    .run(Duration::from_secs(longest))
     .unwrap();
     (ended, fs::read_to_string(says).unwrap())
 }
@@ -90,4 +89,47 @@ fn what_takes_too_long_is_ended() {
     let (ended, _) = run(&place, "bombers-link.test-long", &["wait".into()], 2);
     assert_eq!(ended, Ended::TookTooLong);
     assert!(began.elapsed() < Duration::from_secs(10));
+}
+
+// A program that opens a port of its own, such as a server, can't be reached there from outside its box.
+#[test]
+fn nobody_reaches_a_port_in_the_box() {
+    let place = place(env!("CARGO_BIN_EXE_tries"));
+    let told = place.inside.join("port.txt");
+    let knock = || {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(10) {
+            if let Ok(port) = fs::read_to_string(&told).unwrap_or_default().parse::<u16>() {
+                return Some(TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3)).is_ok());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    };
+    let mut open = Command::new(place.inside.join("program.exe")).arg("listen").current_dir(&place.inside).spawn().unwrap();
+    let reached = knock();
+    open.kill().unwrap();
+    open.wait().unwrap();
+    assert_eq!(reached, Some(true), "a door nobody can find anyway shows nothing");
+
+    fs::remove_file(&told).unwrap();
+    let says = place.all.path().join("says.txt");
+    let running = Closed {
+        name: "bombers-link.test-port",
+        program: &place.inside.join("program.exe"),
+        args: &["listen".into()],
+        folder: &place.inside,
+        starts_in: &place.inside,
+        own: &place.own,
+        reads: &[],
+        env: &[("SystemRoot".into(), system())],
+        says: File::create(&says).unwrap(),
+    }
+    .start()
+    .unwrap();
+    let reached = knock();
+    println!("a port in the box: {reached:?}, {}", fs::read_to_string(&says).unwrap());
+    assert_ne!(reached, Some(true));
+    // Either it is there and shut to us, or Windows didn't even let it make one.
+    assert!(reached == Some(false) || running.ended(Duration::from_secs(1)).unwrap().is_some());
 }

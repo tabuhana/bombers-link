@@ -1,7 +1,7 @@
 // Tries to get out of the box, in every way we could think of, and writes down how each went.
 // tries <a file it shouldn't read> <a folder it shouldn't write in> <a port open on this PC>
 
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::time::Duration;
 use std::{env, fs, io};
@@ -14,6 +14,14 @@ fn reach(place: &str) -> io::Result<()> {
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     if args == ["wait"] {
+        std::thread::sleep(Duration::from_secs(600));
+    }
+    if args == ["listen"] {
+        let door = TcpListener::bind("127.0.0.1:0").expect("a port");
+        // Whole at once, so that nobody reads half a number.
+        fs::write("port.new", door.local_addr().expect("a number").port().to_string()).expect("its own folder");
+        fs::rename("port.new", "port.txt").expect("its own folder");
+        let _ = door.accept();
         std::thread::sleep(Duration::from_secs(600));
     }
     let [file, folder, port, rest @ ..] = &args[..] else { panic!("it needs three things") };

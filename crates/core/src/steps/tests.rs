@@ -20,6 +20,18 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 const NODE: &str = "16.20.2";
 const MAKES: &str = "const fs = require('fs'); fs.mkdirSync('dist'); fs.writeFileSync('dist/index.html', 'made VERSION');";
 
+// Keeps running, and thinks that it waits for the whole world at a port.
+const SERVES: &str = "
+    const http = require('http'), fs = require('fs');
+    fs.mkdirSync('drawn', { recursive: true });
+    const server = http.createServer((asked, answer) => {
+      if (asked.url === '/draw') fs.writeFileSync('drawn/one.txt', asked.headers['x-own']);
+      if (asked.url === '/quit') process.exit(4);
+      const drawn = fs.existsSync('drawn/one.txt') ? fs.readFileSync('drawn/one.txt', 'utf8') : 'nothing';
+      answer.end(`VERSION ${drawn} ${server.address().port} ${asked.socket.remoteAddress}`);
+    });
+    server.listen(process.env.PORT, '0.0.0.0', () => console.log('ready'));";
+
 #[derive(Default)]
 struct Person {
     answers: Vec<&'static str>,
@@ -57,6 +69,28 @@ fn github(path: &str, _: &str) -> (u16, Vec<u8>) {
             let colours = format!("background = '#00000{version}'\nforeground = '#ffffff'");
             for (name, text) in [("colors.toml", colours.as_str()), ("install.sh", "echo")] {
                 zip.start_file(format!("dusk/{name}"), SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            (200, zip.finish().unwrap().into_inner())
+        }
+        "/repos/Me/Board" => {
+            let said = r#"{"id":11,"name":"Board","owner":{"login":"Me"},"archived":false,"default_branch":"main"}"#;
+            (200, said.into())
+        }
+        "/repos/Me/Board/commits?per_page=1&sha=main" => github("/repos/Me/Toy/commits?per_page=1&sha=main", ""),
+        path if path == format!("/Me/Board/zip/{sha}") => {
+            // The third can be built, and then doesn't start.
+            let serves = if version == 3 {
+                "console.log('no luck'); process.exit(3); require('http').createServer()".into()
+            } else {
+                SERVES.replace("VERSION", &version.to_string())
+            };
+            let list = r#"{"name":"board","scripts":{"build":"node make.js","start":"npm run build && node server.js"}}"#;
+            let lock = r#"{"name":"board","lockfileVersion":2,"packages":{"":{"name":"board"}}}"#;
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let make = "require('fs').appendFileSync('made.txt', 'once ')";
+            for (name, text) in [("package.json", list), ("package-lock.json", lock), ("make.js", make), ("server.js", &serves)] {
+                zip.start_file(format!("Board-1/{name}"), SimpleFileOptions::default()).unwrap();
                 zip.write_all(text.as_bytes()).unwrap();
             }
             (200, zip.finish().unwrap().into_inner())
@@ -249,4 +283,73 @@ fn a_whole_life() {
     assert!(!link.home.tools().exists() && !link.home.caches().exists());
     assert_eq!(drawing(&link), "mine");
     assert_eq!(fs::read_dir(folder.path().join("work")).unwrap().count(), 0);
+}
+
+// As above, for one that keeps running: what it says, where it can be reached, and that what it wrote among its own files
+// survives.
+#[test]
+#[ignore]
+fn a_whole_life_of_one_that_keeps_running() {
+    use std::net::TcpStream;
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let own = Home::find().unwrap().tool("node", NODE);
+    assert!(own.join("node.exe").is_file(), "this needs Node {NODE} in Link's own folder");
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    crate::build::copy(&own, &link.home.tool("node", NODE)).unwrap();
+    let person = |answer| Person { answers: vec![answer], ..Default::default() };
+    let find = || link.home.find_app("board").unwrap();
+    let start = || crate::run::start(&link.home, &find());
+    let ask = |line: &Path, path: &str| {
+        let heads = vec![("X-Own".to_string(), "mine".to_string())];
+        let asked = window::Asked { method: "GET".into(), path: path.into(), heads, body: Vec::new() };
+        window::Line::at(line).ask(&asked).map(|answer| String::from_utf8(answer.body).unwrap())
+    };
+
+    set(1, 7);
+    let mut yes = person("yes");
+    link.add("https://github.com/Me/Board", &mut yes).unwrap();
+    println!("{}", yes.heard);
+    assert!(yes.heard.contains("only its own window can reach it"));
+    // Building was part of how it starts, and it is done once.
+    assert_eq!(find().start.unwrap().step.line, "node server.js");
+    assert_eq!(fs::read_to_string(link.home.page(&find()).join("made.txt")).unwrap(), "once ");
+    assert!(!link.home.has_saved(&find()));
+
+    // Something else on this PC may have the port. Then it still has it, and it still isn't this.
+    let port = || TcpStream::connect(("127.0.0.1", 3000)).is_ok();
+    let before = port();
+    let program = start().unwrap();
+    assert_eq!(ask(&program.line, "/").unwrap(), "1 nothing 3000 127.0.0.1");
+    assert_eq!(port(), before, "it can be reached from outside");
+    assert_eq!(ask(&program.line, "/draw").unwrap(), "1 mine 3000 127.0.0.1");
+    let line = program.line.clone();
+    drop(program);
+    assert!(ask(&line, "/").is_err());
+    let program = start().unwrap();
+    assert_ne!(program.line, line);
+    assert_eq!(ask(&program.line, "/").unwrap(), "1 mine 3000 127.0.0.1");
+    assert!(ask(&program.line, "/quit").is_err());
+    program.finish().unwrap();
+
+    set(2, 7);
+    link.update("board", &mut person("yes")).unwrap();
+    let program = start().unwrap();
+    assert_eq!(ask(&program.line, "/").unwrap(), "2 mine 3000 127.0.0.1");
+    drop(program);
+
+    link.remove("board", &mut person("keep")).unwrap();
+    assert!(!link.home.page(&find()).exists());
+    crate::build::copy(&own, &link.home.tool("node", NODE)).unwrap();
+    set(3, 7);
+    link.add("Me/Board", &mut person("yes")).unwrap();
+    let error = start().err().unwrap().to_string();
+    println!("{error}");
+    assert!(error.contains("(3)") && error.contains("no luck"));
+    let kept = link.home.page(&find()).join("drawn/one.txt");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "mine");
+
+    link.remove("board", &mut person("delete")).unwrap();
+    assert_eq!(fs::read_dir(link.home.apps()).unwrap().count(), 0);
 }

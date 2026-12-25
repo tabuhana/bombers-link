@@ -8,6 +8,7 @@ use link::get::{GitHub, Got};
 use link::home::Home;
 use link::known::KnownList;
 use link::look::look;
+use link::run;
 use link::steps::{Link, Talk};
 use link::theme::Themes;
 
@@ -55,9 +56,6 @@ enum Command {
     List,
 }
 
-// Switched off until the user has said yes to it.
-const MAY_SAVE_FILES: bool = false;
-
 fn main() -> Result<()> {
     match Args::parse().command {
         Command::Look { link } => {
@@ -78,23 +76,39 @@ fn main() -> Result<()> {
         Command::Open { name } => {
             let home = Home::find()?;
             let app = home.find_app(&name)?;
-            let _open = home.while_open(&app)?;
+            // Two of the same program would write over each other's files.
+            let _open = if app.start.is_some() { home.while_closed(&app)? } else { home.while_open(&app)? };
             if !home.is_there(&app) {
                 bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
             }
+            let program = match app.start {
+                Some(_) => {
+                    println!("Starting {} in its closed box...", app.name);
+                    Some(run::start(&home, &app)?)
+                }
+                None => None,
+            };
+            let page = home.page(&app);
             window::show(&window::App {
                 title: &app.name,
-                page: &home.page(&app),
+                from: match &program {
+                    Some(program) => window::From::Program(&program.line),
+                    None => window::From::Folder(&page),
+                },
                 saves: &home.saves(&app),
-                may_save_files: MAY_SAVE_FILES,
+                may_save_files: true,
             })?;
+            if let Some(program) = program {
+                println!("Giving it a moment to save what you made...");
+                program.finish()?;
+            }
         }
         Command::List => {
             let home = Home::find()?;
             let all = home.all()?;
             let themes = Themes::find()?.all()?;
             if all.is_empty() && themes.is_empty() {
-                println!("No apps yet. Add one with: bombers-link add <link>");
+                println!("No apps yet. Add one with: bottle add <link>");
             }
             for app in all {
                 let now = if home.is_there(&app) { "the version from" } else { "removed, what it saved is kept, from" };

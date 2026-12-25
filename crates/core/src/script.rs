@@ -5,9 +5,10 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Step {
     pub line: String,
     pub settings: Vec<(String, String)>,
@@ -16,6 +17,8 @@ pub struct Step {
 const NAMES: [&str; 8] = ["build", "build:prod", "build:production", "build-prod", "production", "bundle", "dist", "compile"];
 // Others name it as something that happens along the way. Then it only counts when a tool that builds is in it.
 const OTHERS: [&str; 5] = ["heroku-postbuild", "deploy", "postinstall", "prepare", "prepublishOnly"];
+const STARTS: [&str; 5] = ["start:prod", "start:production", "start", "serve", "server"];
+const MAINS: [&str; 4] = ["server.js", "index.js", "app.js", "main.js"];
 const DEEPEST: usize = 8;
 
 static BUILDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -43,6 +46,21 @@ pub fn steps(list: &Value, name: &str) -> Result<Vec<Step>> {
     let mut all = Vec::new();
     add(list, name, &[], 0, &mut all)?;
     Ok(all)
+}
+
+// How a project that keeps running is started. The last step is the one that keeps going, and what is before it is part
+// of building it.
+pub fn start(list: &Value, has: impl Fn(&str) -> bool) -> Result<(Vec<Step>, Step)> {
+    let named = STARTS.iter().find(|name| list["scripts"][**name].as_str().is_some_and(|line| !line.trim().is_empty()));
+    let mut all = match named {
+        Some(name) => steps(list, name)?,
+        None => {
+            let main = list["main"].as_str().into_iter().chain(MAINS).find(|file| has(file.trim_start_matches("./")));
+            main.map(|file| Step { line: format!("node \"{file}\""), settings: Vec::new() }).into_iter().collect()
+        }
+    };
+    let Some(last) = all.pop() else { bail!("it doesn't say how it is started") };
+    Ok((all, last))
 }
 
 fn add(list: &Value, name: &str, settings: &[(String, String)], deep: usize, all: &mut Vec<Step>) -> Result<()> {
@@ -113,6 +131,22 @@ mod tests {
         );
         assert_eq!(of(json!({ "deploy": "gh-pages -d dist", "prepare": "husky" })), None);
         assert_eq!(of(json!({ "build": " " })), None);
+    }
+
+    #[test]
+    fn how_it_is_started() {
+        let list = json!({ "scripts": {
+            "build": "webpack",
+            "start:dev": "node server.js --dev",
+            "start:prod": "npm run build && npm run start",
+            "start": "NODE_ENV=production node server.js",
+        }});
+        let last = step("node server.js", &[("NODE_ENV", "production")]);
+        assert_eq!(start(&list, |_| false).unwrap(), (vec![step("webpack", &[])], last));
+        let of = |list: Value| start(&list, |file| file == "lib/a b.js" || file == "app.js").map(|(_, last)| last.line);
+        assert_eq!(of(json!({ "main": "./lib/a b.js" })).unwrap(), "node \"./lib/a b.js\"");
+        assert_eq!(of(json!({ "main": "gone.js" })).unwrap(), "node \"app.js\"");
+        assert!(start(&json!({}), |_| false).is_err());
     }
 
     #[test]

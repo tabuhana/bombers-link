@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
-use crate::build::copy;
+use crate::build::{Start, Times, copy, files};
+use crate::files::Files;
 use crate::get::Version;
 use crate::home::Home;
 use crate::theme::is_licence;
@@ -36,6 +37,9 @@ pub struct App {
     pub tools: Option<Vec<String>>,
     #[serde(default)]
     pub licence: Option<String>,
+    // For one that keeps running while it is open. The others are only a page.
+    #[serde(default)]
+    pub start: Option<Start>,
 }
 
 impl App {
@@ -56,6 +60,7 @@ impl App {
             rest: rest.into(),
             tools: Some(tools.into()),
             licence: None,
+            start: None,
         }
     }
 
@@ -68,6 +73,10 @@ impl App {
         format!("bombers-link.{}", self.id).chars().take(64).collect()
     }
 }
+
+// In the folder of an app that keeps running: when each file was last changed as Link put it there. The rest is the app's
+// own doing, and that is what it saved.
+const PUT: &str = ".bombers-link.json";
 
 impl Home {
     fn app(&self, id: &str) -> PathBuf {
@@ -83,13 +92,43 @@ impl Home {
         self.app(&app.id).join("saves")
     }
 
+    // What it says while it runs.
+    pub fn says(&self, app: &App) -> PathBuf {
+        self.app(&app.id).join("says.txt")
+    }
+
     // Not when it was removed and only what it saved is still here.
     pub fn is_there(&self, app: &App) -> bool {
-        self.page(app).join("index.html").is_file()
+        let page = self.page(app);
+        if app.start.is_some() { page.join(PUT).is_file() } else { page.join("index.html").is_file() }
+    }
+
+    // What an app wrote in its own folder, for when that folder is taken away.
+    fn kept(&self, app: &App) -> PathBuf {
+        self.app(&app.id).join("kept")
+    }
+
+    // The files in its folder that it made or changed itself.
+    fn made(&self, app: &App) -> Result<Vec<String>> {
+        let page = self.page(app);
+        if !page.join(PUT).exists() {
+            return Ok(Vec::new());
+        }
+        let put: Times = serde_json::from_str(&fs::read_to_string(page.join(PUT))?)
+            .with_context(|| format!("what {} saved can't be told from the rest of it", app.name))?;
+        let now = files(&page)?.into_iter().filter(|(name, at)| name != PUT && put.get(name) != Some(at));
+        Ok(now.map(|(name, _)| name).collect())
+    }
+
+    // Done again it only writes the newest over what is there, so nothing is lost when it is broken off.
+    fn set_aside(&self, app: &App) -> Result<()> {
+        bring(&self.page(app), &self.made(app)?, &self.kept(app))
     }
 
     pub fn has_saved(&self, app: &App) -> bool {
-        fs::read_dir(self.saves(app)).is_ok_and(|mut saved| saved.next().is_some())
+        let has = |folder| fs::read_dir(folder).is_ok_and(|mut saved| saved.next().is_some());
+        // One that can't be told counts, so that nobody hears there is nothing to lose.
+        has(self.saves(app)) || has(self.kept(app)) || self.made(app).map_or(true, |made| !made.is_empty())
     }
 
     // Held while the app is open. More than one window may.
@@ -123,19 +162,43 @@ impl Home {
 
     // Puts a finished page in place of the one that was there. What the app saved stays as it is.
     pub fn keep(&self, app: &App, page: &Path) -> Result<()> {
-        let folder = self.app(&app.id);
-        let (new, now, old) = (folder.join("page.new"), folder.join("page"), folder.join("page.old"));
+        let new = self.app(&app.id).join("page.new");
         clear(&new)?;
         copy(page, &new)?;
         if !new.join("index.html").is_file() {
             bail!("the finished page has no first page");
         }
+        self.put(app, &new)
+    }
+
+    // The same for one that keeps running. All of it is moved, because it needs its packages too, and what it wrote in its
+    // own folder before is in the new one.
+    pub fn keep_program(&self, app: &App, made: &Path, times: &Times) -> Result<()> {
+        let new = self.app(&app.id).join("page.new");
+        clear(&new)?;
+        fs::create_dir_all(self.app(&app.id))?;
+        aside(made, &new).context("the finished app couldn't be moved")?;
+        no_links(&new)?;
+        self.set_aside(app)?;
+        let kept = self.kept(app);
+        if kept.exists() {
+            bring(&kept, Files::open(&kept)?.names(), &new)?;
+        }
+        fs::write(new.join(PUT), serde_json::to_string(times)?)?;
+        self.put(app, &new)?;
+        clear(&kept)
+    }
+
+    fn put(&self, app: &App, new: &Path) -> Result<()> {
+        self.set_aside(app)?;
+        let folder = self.app(&app.id);
+        let (now, old) = (folder.join("page"), folder.join("page.old"));
         clear(&old)?;
         if now.exists() {
-            fs::rename(&now, &old).context("the version that was there couldn't be put aside")?;
+            aside(&now, &old).context("the version that was there couldn't be put aside")?;
         }
-        if let Err(error) = fs::rename(&new, &now) {
-            let _ = fs::rename(&old, &now);
+        if let Err(error) = aside(new, &now) {
+            let _ = aside(&old, &now);
             return Err(error).context("the finished page couldn't be put in place");
         }
         fs::write(folder.join("app.json"), serde_json::to_string_pretty(app)?)?;
@@ -166,11 +229,16 @@ impl Home {
             aside(&folder, &gone).with_context(|| format!("{} couldn't be removed, and is still all there", app.name))?;
             return clear(&gone);
         }
+        self.set_aside(app)?;
         let gone = folder.join("page.gone");
         clear(&gone)?;
         aside(&self.page(app), &gone).with_context(|| format!("{} couldn't be removed, and is still all there", app.name))?;
         for left in [gone, folder.join("licence"), folder.join("page.new"), folder.join("page.old")] {
             clear(&left)?;
+        }
+        let says = self.says(app);
+        if says.exists() {
+            fs::remove_file(says)?;
         }
         Ok(())
     }
@@ -243,6 +311,32 @@ pub fn aside(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+// Copies these files, and puts each in the same place there.
+fn bring(from: &Path, names: &[String], to: &Path) -> Result<()> {
+    for name in names {
+        let place = |folder: &Path| name.split('/').fold(folder.to_path_buf(), |path, step| path.join(step));
+        let to = place(to);
+        fs::create_dir_all(to.parent().context("a file has a folder")?)?;
+        fs::copy(place(from), &to).with_context(|| format!("{name} couldn't be brought along"))?;
+    }
+    Ok(())
+}
+
+// Takes away every shortcut a build may have made. They could lead out of the folder.
+fn no_links(folder: &Path) -> Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            // Only the shortcut goes, and what it leads to stays.
+            fs::remove_dir(entry.path()).or_else(|_| fs::remove_file(entry.path()))?;
+        } else if kind.is_dir() {
+            no_links(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn clear(folder: &Path) -> Result<()> {
     if folder.exists() {
         fs::remove_dir_all(folder).with_context(|| format!("{} couldn't be taken away", folder.display()))?;
@@ -301,6 +395,43 @@ mod tests {
         assert!(home.keep(&app("Me", "3"), &page).is_err());
         assert!(home.is_there(&one));
         assert_eq!(home.all().unwrap(), [app("Me", "2")]);
+    }
+
+    // It writes among its own files, and only those are its doing.
+    #[test]
+    fn what_a_running_app_wrote_comes_along() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(&folder.path().join("home"));
+        let step = crate::script::Step { line: "node a.js".into(), settings: Vec::new() };
+        let one = App { start: Some(Start { folder: String::new(), step }), ..app("Me", "1") };
+        let version = |text: &str| {
+            let made = folder.path().join("made");
+            fs::create_dir_all(made.join("node_modules/x")).unwrap();
+            for name in ["a.js", "data.json", "node_modules/x/x.js"] {
+                fs::write(made.join(name), text).unwrap();
+            }
+            let times = files(&made).unwrap();
+            home.keep_program(&one, &made, &times)
+        };
+        version("one").unwrap();
+        let read = |name: &str| fs::read_to_string(home.page(&one).join(name)).unwrap();
+        assert!(home.is_there(&one) && !home.has_saved(&one));
+        thread::sleep(Duration::from_millis(20));
+        fs::write(home.page(&one).join("data.json"), "mine").unwrap();
+        fs::create_dir(home.page(&one).join("drawn")).unwrap();
+        fs::write(home.page(&one).join("drawn/b.json"), "a drawing").unwrap();
+        assert!(home.has_saved(&one));
+        for _ in 0..2 {
+            version("two").unwrap();
+            assert_eq!((read("a.js"), read("node_modules/x/x.js")), ("two".into(), "two".into()));
+            assert_eq!((read("data.json"), read("drawn/b.json")), ("mine".into(), "a drawing".into()));
+        }
+        home.remove(&one, false).unwrap();
+        assert!(!home.is_there(&one) && !home.page(&one).exists() && home.has_saved(&one));
+        version("three").unwrap();
+        assert_eq!((read("a.js"), read("data.json"), read("drawn/b.json")), ("three".into(), "mine".into(), "a drawing".into()));
+        home.remove(&one, true).unwrap();
+        assert_eq!(fs::read_dir(home.apps()).unwrap().count(), 0);
     }
 
     #[test]

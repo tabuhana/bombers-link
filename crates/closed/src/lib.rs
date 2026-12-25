@@ -7,7 +7,7 @@ use std::io::{Error, Result};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
@@ -15,18 +15,18 @@ use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GENERIC_ALL, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
-    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS,
+    SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, FreeSid,
-    GetSidSubAuthority, GetTokenInformation, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY, TokenDefaultDacl, TokenLogonSid,
-    WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid, WinWorldSid,
+    ACCESS_ALLOWED_ACE, ACL, CreateRestrictedToken, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    EqualSid, FreeSid, GetAce, GetSidSubAuthority, GetTokenInformation, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY, TokenDefaultDacl,
+    TokenLogonSid, TokenSessionId, WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid, WinWorldSid,
 };
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_UI_RESTRICTIONS,
@@ -60,7 +60,6 @@ pub struct Closed<'a> {
     pub env: &'a [(OsString, OsString)],
     // Where what it says goes. Outside its folder, so it can't be swapped for something else.
     pub says: File,
-    pub longest: Duration,
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,7 +70,11 @@ pub enum Ended {
 
 impl Closed<'_> {
     // Comes back when the program has ended. Whatever it started ends with it.
-    pub fn run(self) -> Result<Ended> {
+    pub fn run(self, longest: Duration) -> Result<Ended> {
+        self.start()?.wait(longest)
+    }
+
+    pub fn start(self) -> Result<Running> {
         let who = Who::of(self.name)?;
         who.may(self.folder, CHANGE)?;
         // Where Windows tells the program to put what is only there for a while. It doesn't make it by itself.
@@ -125,21 +128,58 @@ impl Closed<'_> {
         // SAFETY: Windows just gave these two to us.
         let (program, _thread) =
             unsafe { (OwnedHandle::from_raw_handle(started.hProcess), OwnedHandle::from_raw_handle(started.hThread)) };
-        let longest = u32::try_from(self.longest.as_millis()).unwrap_or(u32::MAX - 1);
+        Ok(Running { program, job, who })
+    }
+}
+
+// Everything in the box ends when this is let go. Windows forgets who the box was last.
+pub struct Running {
+    program: OwnedHandle,
+    job: OwnedHandle,
+    who: Who,
+}
+
+impl Running {
+    pub fn wait(self, longest: Duration) -> Result<Ended> {
+        match self.ended(longest)? {
+            Some(code) => Ok(Ended::With(code)),
+            None => {
+                // SAFETY: the job's handle is ours and open.
+                yes(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
+                Ok(Ended::TookTooLong)
+            }
+        }
+    }
+
+    // What it ended with, if it does before this long.
+    pub fn ended(&self, longest: Duration) -> Result<Option<u32>> {
+        let longest = u32::try_from(longest.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: the program's handle is ours and open.
-        match unsafe { WaitForSingleObject(program.as_raw_handle(), longest) } {
+        match unsafe { WaitForSingleObject(self.program.as_raw_handle(), longest) } {
             WAIT_OBJECT_0 => {
                 let mut code = 0;
                 // SAFETY: as above.
-                yes(unsafe { GetExitCodeProcess(program.as_raw_handle(), &mut code) })?;
-                Ok(Ended::With(code))
+                yes(unsafe { GetExitCodeProcess(self.program.as_raw_handle(), &mut code) })?;
+                Ok(Some(code))
             }
-            WAIT_TIMEOUT => {
-                // SAFETY: the job's handle is ours and open.
-                yes(unsafe { TerminateJobObject(job.as_raw_handle(), 1) })?;
-                Ok(Ended::TookTooLong)
-            }
+            WAIT_TIMEOUT => Ok(None),
             _ => Err(Error::last_os_error()),
+        }
+    }
+
+    // Where a channel that the box made under `LOCAL\` is for the rest of this PC. It is open to the person whose PC it
+    // is and to the box itself: no other box, no other person, and nothing over the network.
+    pub fn channel(&self, name: &str) -> Result<PathBuf> {
+        let (mut id, mut session, mut size) = (null_mut(), 0u32, 0);
+        // SAFETY: each place is ours and as big as is said, and the text ends in a zero and is freed.
+        unsafe {
+            let own = own_rights(TOKEN_QUERY)?;
+            yes(GetTokenInformation(own.as_raw_handle(), TokenSessionId, (&raw mut session).cast(), 4, &mut size))?;
+            yes(ConvertSidToStringSidW(self.who.id, &mut id))?;
+            let long = (0..).take_while(|at| *id.add(*at) != 0).count();
+            let who = String::from_utf16_lossy(std::slice::from_raw_parts(id, long));
+            LocalFree(id.cast());
+            Ok(format!(r"\\.\pipe\Sessions\{session}\AppContainerNamedObjects\{who}\{name}").into())
         }
     }
 }
@@ -203,6 +243,11 @@ impl Who {
                 null_mut(),
                 &mut all,
             );
+            // Telling every file in it again would take seconds each time an app opens.
+            if got == 0 && self.has(old, what) {
+                LocalFree(all);
+                return Ok(());
+            }
             let done = zero(got).and_then(|()| zero(SetEntriesInAclW(2, entries.as_ptr(), old, &mut new))).and_then(|()| {
                 zero(SetNamedSecurityInfoW(
                     path.as_ptr().cast_mut(),
@@ -218,6 +263,27 @@ impl Who {
             LocalFree(all);
             done
         }
+    }
+
+    // Whether both names are on a folder's list already, for this much and for all that is in it.
+    unsafe fn has(&self, list: *const ACL, what: u32) -> bool {
+        const ALLOWED: u8 = 0;
+        let is_there = |id: PSID| {
+            // SAFETY: the list is whole, and one that allows something has the name right behind it.
+            !list.is_null()
+                && (0..u32::from(unsafe { (*list).AceCount })).any(|at| unsafe {
+                    let mut one = null_mut();
+                    if GetAce(list, at, &mut one) == 0 {
+                        return false;
+                    }
+                    let one = one.cast::<ACCESS_ALLOWED_ACE>();
+                    (*one).Header.AceType == ALLOWED
+                        && u32::from((*one).Header.AceFlags) == SUB_CONTAINERS_AND_OBJECTS_INHERIT
+                        && (*one).Mask == what
+                        && EqualSid((&raw mut (*one).SidStart).cast(), id) != 0
+                })
+        };
+        is_there(self.id) && is_there(self.second())
     }
 }
 
@@ -251,10 +317,7 @@ fn rights(who: &Who) -> Result<OwnedHandle> {
     let (mut everybody, mut users) = (known(WinWorldSid)?, known(WinBuiltinUsersSid)?);
     // SAFETY: each place is ours and as big as is said, and what Windows hands out is closed or freed.
     unsafe {
-        let mut own = null_mut();
-        let to = TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
-        yes(OpenProcessToken(GetCurrentProcess(), to, &mut own))?;
-        let own = OwnedHandle::from_raw_handle(own);
+        let own = own_rights(TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
         // Who is signed in right now. A program can't start on this screen without it.
         let mut signed_in = vec![0usize; 64];
         let mut size = 0;
@@ -286,6 +349,16 @@ fn rights(who: &Who) -> Result<OwnedHandle> {
         let done = yes(SetTokenInformation(less.as_raw_handle(), TokenDefaultDacl, (&raw const with).cast(), size));
         LocalFree(new.cast());
         done.map(|()| less)
+    }
+}
+
+// Those of the person using this PC.
+fn own_rights(to: u32) -> Result<OwnedHandle> {
+    let mut own = null_mut();
+    // SAFETY: Windows fills it in, and then it is ours.
+    unsafe {
+        yes(OpenProcessToken(GetCurrentProcess(), to, &mut own))?;
+        Ok(OwnedHandle::from_raw_handle(own))
     }
 }
 

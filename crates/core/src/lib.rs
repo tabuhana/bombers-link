@@ -18,6 +18,8 @@ pub mod look;
 pub mod needs;
 pub mod node;
 pub mod packages;
+pub mod recipes;
+pub mod run;
 pub mod saves;
 pub mod scanner;
 pub mod script;

@@ -35,3 +35,5 @@ const [soon, now] = [fs.realpath.native, fs.realpathSync.native];
 const how = (options) => (typeof options === 'string' ? options : { encoding: options?.encoding });
 fs.realpath = Object.assign((place, options, done) => isAbove(place) ? process.nextTick(done ?? options, null, path.resolve(place)) : soon(place, typeof options === 'function' ? {} : how(options), done ?? options), { native: soon });
 fs.realpathSync = Object.assign((place, options) => (isAbove(place) ? path.resolve(place) : now(place, how(options))), { native: now });
+// Newer code takes these by name, and gets the ones from before otherwise.
+require('module').syncBuiltinESMExports();

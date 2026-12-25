@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 
 use crate::address::{self, Address};
 use crate::apps::App;
-use crate::build::build;
+use crate::build::{Project, build};
 use crate::check::check;
 use crate::files::Files;
 use crate::gather::gather;
@@ -15,6 +15,7 @@ use crate::kind::Kind;
 use crate::known::KnownList;
 use crate::look::What;
 use crate::node::NodeSite;
+use crate::recipes;
 use crate::scanner::Scan;
 use crate::theme::{self, Themes};
 
@@ -82,7 +83,7 @@ impl Link {
             // Its folder and its saves go by the name it was added with.
             (app.id, app.name) = (now.id.clone(), now.name.clone());
         } else if self.home.all()?.iter().any(|one| one.id == app.id && self.home.is_there(one)) {
-            bail!("{} is already there. Get its newest version with: bombers-link update {0}", app.name);
+            bail!("{} is already there. Get its newest version with: bottle update {0}", app.name);
         }
         let _closed = self.home.while_closed(&app)?;
 
@@ -110,8 +111,9 @@ impl Link {
             return self.dress(app, &Files::open(&got.files())?, &what.part.folder, talk);
         }
         let Some(("Node", asked)) = &what.needs.language else { bail!("Link can only get what a Node project needs so far") };
-        if what.part.kind != Kind::Page && what.part.kind != Kind::Game {
-            bail!("Link can only build projects that become a page so far");
+        let keeps_running = what.part.kind == Kind::Served;
+        if !keeps_running && !matches!(what.part.kind, Kind::Page | Kind::Game) {
+            bail!("Link can only build projects that have a page so far");
         }
         let node = self.node.pick(asked.as_deref())?;
         app.tools = Some(vec![format!("node/{node}")]);
@@ -126,7 +128,17 @@ impl Link {
             bail!("something in its packages is known to do harm, so it wasn't built");
         }
         talk.say("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.\n");
-        if !is(&talk.ask("Build it in a closed box, without internet and without your files? Type yes: ")?, "yes") {
+        for recipe in recipes::of(app.repo) {
+            talk.say(&format!("{}\n", recipe.why));
+        }
+        let question = match keeps_running {
+            true => {
+                "Build it in a closed box, and run it there whenever it is open? It gets no internet and none of your files, and \
+                     only its own window can reach it. Type yes: "
+            }
+            false => "Build it in a closed box, without internet and without your files? Type yes: ",
+        };
+        if !is(&talk.ask(question)?, "yes") {
             self.home.tidy()?;
             talk.say(if now.is_some() {
                 "Not updated. The version you had is still there."
@@ -136,9 +148,16 @@ impl Link {
             return Ok(());
         }
         talk.say(&format!("Building {}...", app.name));
-        let built = build(&got.files(), folder, gathered, &node, &self.home, &app.box_name());
+        let project = Project { files: &got.files(), folder, repo: app.repo, keeps_running };
+        let built = build(&project, gathered, &node, &self.home, &app.box_name());
         let kept = built.and_then(|built| {
-            self.home.keep(&app, &built.page)?;
+            match built.start {
+                Some((start, times)) => {
+                    app.start = Some(start);
+                    self.home.keep_program(&app, &built.page, &times)?;
+                }
+                None => self.home.keep(&app, &built.page)?,
+            }
             self.home.keep_licence(&app, &got.files())
         });
         self.home.tidy()?;
@@ -152,7 +171,7 @@ impl Link {
         talk.say(&if now.is_some() {
             format!("{} is now the version from {}. What it saved is as it was.", app.name, app.day)
         } else {
-            format!("It's ready. Open it with: bombers-link open {}", app.name)
+            format!("It's ready. Open it with: bottle open {}", app.name)
         });
         Ok(())
     }

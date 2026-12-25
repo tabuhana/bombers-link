@@ -4,7 +4,7 @@
 use std::env;
 use std::path::Path;
 
-use link::build::build;
+use link::build::{Project, build};
 use link::files::Files;
 use link::gather::gather;
 use link::home::Home;
@@ -15,7 +15,8 @@ fn main() -> anyhow::Result<()> {
     let (folder, home) = (Path::new(folder), Home::find()?);
     let node = home.tool("node", version);
     let got = gather(&Files::open(folder)?, "", &node, &home)?;
-    let built = build(folder, "", got, &node, &home, "bombers-link.try")?;
+    let project = Project { files: folder, folder: "", repo: 0, keeps_running: false };
+    let built = build(&project, got, &node, &home, "bombers-link.try")?;
     println!("{}", built.page.display());
     for name in Files::open(&built.page)?.names() {
         println!("  {name}");

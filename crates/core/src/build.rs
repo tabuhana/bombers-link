@@ -1,4 +1,5 @@
-// Builds a project in a closed box, and finds the finished page. This is the first time anything of it runs.
+// Builds a project in a closed box, and finds the finished page, or how to start it when it keeps running. This is the
+// first time anything of it runs.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -9,23 +10,42 @@ use std::{env, io};
 
 use anyhow::{Context, Result, bail};
 use closed::{Closed, Ended};
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::files::{Files, join};
 use crate::gather::Gathered;
 use crate::home::Home;
-use crate::{packages, script};
+use crate::{packages, recipes, script};
 
 const LONGEST: Duration = Duration::from_secs(15 * 60);
+
+// GitHub gives each repo a number, and what Link has to change in one goes by that.
+pub struct Project<'a> {
+    pub files: &'a Path,
+    pub folder: &'a str,
+    pub repo: u64,
+    pub keeps_running: bool,
+}
 
 pub struct Built {
     // The folder that is the whole finished app.
     pub page: PathBuf,
+    // Only for one that keeps running, with when each of its files was last changed.
+    pub start: Option<(Start, Times)>,
     _work: TempDir,
 }
 
-// `repo` is where the files are, `folder` the project in them, and `name` what its box is called.
-pub fn build(repo: &Path, folder: &str, gathered: Gathered, node: &Path, home: &Home, name: &str) -> Result<Built> {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    // Where in the app it is started.
+    pub folder: String,
+    pub step: script::Step,
+}
+
+// `name` is what its box is called.
+pub fn build(project: &Project, gathered: Gathered, node: &Path, home: &Home, name: &str) -> Result<Built> {
+    let Project { files: repo, folder, repo: number, keeps_running } = *project;
     let work = home.work()?;
     let (app, own) = (work.path().join("app"), work.path().join("own"));
     fs::create_dir(&own)?;
@@ -40,11 +60,22 @@ pub fn build(repo: &Path, folder: &str, gathered: Gathered, node: &Path, home: &
     let project = folder.split('/').filter(|step| !step.is_empty()).fold(app.clone(), |path, step| path.join(step));
     let list = fs::read_to_string(project.join("package.json")).ok().and_then(|text| packages::json(&text));
     let list = list.context("it has no list that says how it is built")?;
-    let Some(script) = script::name(&list) else { bail!("it doesn't say how it is built") };
+    recipes::of(number).try_for_each(|recipe| recipe.follow(&project))?;
+    let mut steps = match script::name(&list) {
+        Some(script) => script::steps(&list, script)?,
+        None if keeps_running => Vec::new(),
+        None => bail!("it doesn't say how it is built"),
+    };
+    let mut start = None;
+    if keeps_running {
+        let (before, last) = script::start(&list, |file| project.join(file).is_file())?;
+        steps.extend(before.into_iter().filter(|step| !steps.contains(step)).collect::<Vec<_>>());
+        start = Some(last);
+    }
     let before = files(&app)?;
     let began = SystemTime::now();
     let first = home.first()?;
-    for step in script::steps(&list, script)? {
+    for step in steps {
         let says = work.path().join("says.txt");
         let ended = Closed {
             name,
@@ -54,11 +85,10 @@ pub fn build(repo: &Path, folder: &str, gathered: Gathered, node: &Path, home: &
             starts_in: &project,
             own: &own,
             reads: &[node, &first],
-            env: &settings(&app, &project, &own, node, &first, &step)?,
+            env: &settings(&app, &project, &own, node, &first, &step, For::Building)?,
             says: File::create(&says)?,
-            longest: LONGEST,
         }
-        .run()
+        .run(LONGEST)
         .context("the closed box couldn't be opened, so nothing was run")?;
         let said = String::from_utf8_lossy(&fs::read(&says)?).into_owned();
         match ended {
@@ -67,18 +97,29 @@ pub fn build(repo: &Path, folder: &str, gathered: Gathered, node: &Path, home: &
             Ended::TookTooLong => bail!("the step `{}` was still going after 15 minutes, so it was stopped", step.line),
         }
     }
+    if let Some(step) = start {
+        let start = Start { folder: folder.into(), step };
+        return Ok(Built { start: Some((start, files(&app)?)), page: app, _work: work });
+    }
     let page = finished(&before, &files(&app)?, began).context("it was built, and no finished page came out of it")?;
-    Ok(Built { page: app.join(page), _work: work })
+    Ok(Built { page: app.join(page), start: None, _work: work })
+}
+
+pub enum For<'a> {
+    Building,
+    // With the name of the channel it waits at.
+    Running(&'a str),
 }
 
 // Everything the box is told. None of this PC's own settings and keys are in it.
-fn settings(
+pub fn settings(
     app: &Path,
     project: &Path,
     own: &Path,
     node: &Path,
     first: &Path,
     step: &script::Step,
+    what_for: For,
 ) -> Result<Vec<(OsString, OsString)>> {
     let system = PathBuf::from(env::var_os("SystemRoot").context("Windows doesn't say where it is")?);
     let bin = |folder: &Path| folder.join("node_modules").join(".bin");
@@ -92,13 +133,21 @@ fn settings(
     for name in ["HOME", "USERPROFILE", "APPDATA"] {
         set(name, own.into());
     }
-    set("CI", "true".into());
     set("NO_UPDATE_NOTIFIER", "1".into());
     set("LINK_BOX", app.into());
     let mut node_says = format!(
         "--preserve-symlinks --preserve-symlinks-main --require \"{}\"",
         first.join("above.js").to_string_lossy().replace('\\', "/")
     );
+    match what_for {
+        For::Building => drop(set("CI", "true".into())),
+        For::Running(line) => {
+            node_says += &format!(" --require \"{}\"", first.join("line.js").to_string_lossy().replace('\\', "/"));
+            for (name, value) in [("LINK_LINE", line), ("PORT", "3000"), ("HOST", "127.0.0.1"), ("NODE_ENV", "production")] {
+                set(name, value.into());
+            }
+        }
+    }
     for (name, value) in &step.settings {
         if name == "NODE_OPTIONS" {
             node_says = format!("{node_says} {value}");
@@ -111,14 +160,14 @@ fn settings(
     Ok(all.into_iter().collect())
 }
 
-fn last(said: &str) -> String {
+pub fn last(said: &str) -> String {
     let lines: Vec<_> = said.lines().filter(|line| !line.trim().is_empty()).map(crate::words::plain).collect();
     lines[lines.len().saturating_sub(30)..].join("\n")
 }
 
-type Times = BTreeMap<String, SystemTime>;
+pub type Times = BTreeMap<String, SystemTime>;
 
-fn files(app: &Path) -> Result<Times> {
+pub fn files(app: &Path) -> Result<Times> {
     let changed = |name: &String| Some((name.clone(), fs::metadata(app.join(name)).ok()?.modified().ok()?));
     Ok(Files::open(app)?.names().iter().filter_map(changed).collect())
 }
@@ -178,12 +227,20 @@ mod tests {
             line: "webpack".into(),
             settings: vec![("NODE_ENV".into(), "production".into()), ("NODE_OPTIONS".into(), "--openssl-legacy-provider".into())],
         };
-        let all = settings(&place("app"), &place("app/web"), &place("own"), &place("node"), &place("a first"), &step).unwrap();
-        let of =
-            |name: &str| all.iter().find(|(own, _)| own == name).map(|(_, value)| value.to_string_lossy().into_owned()).unwrap();
-        assert_eq!((of("NODE_ENV"), of("LINK_STEP")), ("production".into(), "webpack".into()));
-        assert!(of("NODE_OPTIONS").ends_with("--require \"C:/box/a first/above.js\" --openssl-legacy-provider"));
+        let told = |what_for| {
+            settings(&place("app"), &place("app/web"), &place("own"), &place("node"), &place("a first"), &step, what_for).unwrap()
+        };
+        let of = |all: &[(OsString, OsString)], name: &str| {
+            all.iter().find(|(own, _)| own == name).map(|(_, value)| value.to_string_lossy().into_owned()).unwrap()
+        };
+        let all = told(For::Building);
+        assert_eq!((of(&all, "NODE_ENV"), of(&all, "LINK_STEP")), ("production".into(), "webpack".into()));
+        assert!(of(&all, "NODE_OPTIONS").ends_with("--require \"C:/box/a first/above.js\" --openssl-legacy-provider"));
         assert_eq!(all.len(), 13);
+        let all = told(For::Running("x"));
+        assert_eq!((of(&all, "LINK_LINE"), of(&all, "PORT")), ("x".into(), "3000".into()));
+        assert!(of(&all, "NODE_OPTIONS").ends_with("--require \"C:/box/a first/line.js\" --openssl-legacy-provider"));
+        assert_eq!(all.len(), 15);
     }
 
     #[test]

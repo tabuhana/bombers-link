@@ -232,7 +232,7 @@ fn nothing_gets_out_and_saves_stay() {
     let open = door();
     let saves = tempfile::tempdir().unwrap();
     let app = |page: &tempfile::TempDir, saves: &Path, shut| {
-        run(&App { title: "try", page: page.path(), saves, may_save_files: false }, &Way::Unseen { shut }).unwrap()
+        run(&App { title: "try", from: From::Folder(page.path()), saves, may_save_files: false }, &Way::Unseen { shut }).unwrap()
     };
     let said = app(&tries(&open, false), &saves.path().join("open"), false);
     let got: BTreeSet<_> = open.knocked.lock().unwrap().clone();
@@ -296,7 +296,8 @@ fn a_file_goes_only_where_the_person_says() {
         *PLACE.lock().unwrap() = picks.map(|name| folder.path().join(name));
         let saves = folder.path().join("saves").join(name).join(may.to_string());
         thread::sleep(Duration::from_millis(2100));
-        run(&App { title: "try", page: &page, saves: &saves, may_save_files: may }, &Way::Unseen { shut: true }).unwrap();
+        run(&App { title: "try", from: From::Folder(&page), saves: &saves, may_save_files: may }, &Way::Unseen { shut: true })
+            .unwrap();
         assert_eq!(fs::read_dir(saves.join("files")).unwrap().count(), 0, "a piece of it was left behind");
         std::mem::take(&mut *OFFERED.lock().unwrap())
     };
@@ -308,4 +309,110 @@ fn a_file_goes_only_where_the_person_says() {
     assert!(!place.exists() && !place.with_extension("exe").exists());
     assert_eq!(tries("art.txt", Some("mine.txt"), true), ["art.txt"]);
     assert_eq!(fs::read_to_string(place).unwrap(), "a drawing");
+}
+
+const LIVES: &str = r#"<!doctype html><title>start</title><body><script>
+const said = [];
+const attempt = async (name, act) => { try { said.push(`${name}=${await act()}`); } catch (error) { said.push(`${name}=no`); } };
+(async () => {
+  if (location.search === '?again') { document.title = `done ${sessionStorage.said}`; return; }
+  let slow = false;
+  const waits = fetch('/slow').then((answer) => answer.text()).then((text) => { slow = true; return text; });
+  await attempt('pieces', async () => (await fetch('/pieces')).text());
+  said.push(`waited=${slow}`);
+  await attempt('sent', async () => (await fetch('/sent?a=1', { method: 'POST', headers: { 'X-Own': 'é' }, body: 'dräwing' })).text());
+  await attempt('big', async () => (await fetch('/sent', { method: 'PUT', body: 'x'.repeat(300000) })).text());
+  await attempt('moved', async () => (await fetch('/moved')).text());
+  await attempt('gone', async () => (await fetch('/gone')).status);
+  await fetch('/cookie');
+  await attempt('cookie', async () => (await fetch('/cookies')).text());
+  await attempt('slow', () => waits);
+  sessionStorage.said = said.join(' ');
+  location.search = '?again';
+})();
+</script>"#;
+
+// Stands in for an app in its box: a channel, and what a server says at it.
+fn app_at(channel: &str) {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::*;
+
+    let name = HSTRING::from(channel);
+    // SAFETY: it is a file from here on, and closed as one.
+    let make = move || unsafe {
+        let how = PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS;
+        let one = CreateNamedPipeW(&name, PIPE_ACCESS_DUPLEX, how, PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, None);
+        assert!(!one.is_invalid());
+        OwnedHandle::from_raw_handle(one.0)
+    };
+    let mut next = make();
+    thread::spawn(move || {
+        loop {
+            use std::os::windows::io::AsRawHandle;
+            // Also fails when somebody was there first, and that is just as good.
+            // SAFETY: the channel is ours and open.
+            let _ = unsafe { ConnectNamedPipe(HANDLE(next.as_raw_handle()), None) };
+            let one = std::mem::replace(&mut next, make());
+            thread::spawn(move || say(fs::File::from(one)));
+        }
+    });
+}
+
+fn say(mut channel: fs::File) {
+    let (mut all, mut piece) = (Vec::new(), [0; 4096]);
+    let end = loop {
+        if let Some(at) = all.windows(4).position(|end| end == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match channel.read(&mut piece) {
+            Ok(long) if long > 0 => all.extend_from_slice(&piece[..long]),
+            _ => return,
+        }
+    };
+    let head = String::from_utf8_lossy(&all[..end]).into_owned();
+    let of = |name: &str| {
+        let one = head.lines().find(|line| line.to_lowercase().starts_with(&format!("{name}:")));
+        one.map(|line| line[name.len() + 1..].trim().to_string()).unwrap_or_default()
+    };
+    while all.len() - end < of("content-length").parse().unwrap_or(0) {
+        let long = channel.read(&mut piece).unwrap();
+        all.extend_from_slice(&piece[..long]);
+    }
+    let body = String::from_utf8_lossy(&all[end..]).into_owned();
+    let mut words = head.split(' ');
+    let (method, path) = (words.next().unwrap(), words.next().unwrap());
+    let whole = |more: &str, text: &str| format!("HTTP/1.1 200 OK\r\n{more}Content-Length: {}\r\n\r\n{text}", text.len());
+    let said = match path {
+        "/" | "/?again" => whole("Content-Type: text/html; charset=utf-8\r\n", LIVES),
+        "/pieces" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n".into(),
+        "/slow" => {
+            thread::sleep(Duration::from_millis(1500));
+            whole("", "late")
+        }
+        "/sent?a=1" => whole("", &format!("{method},{body},{}", of("origin"))),
+        "/sent" => whole("", &format!("{method},{}", body.len())),
+        "/moved" => "HTTP/1.1 302 Found\r\nLocation: /pieces\r\nContent-Length: 0\r\n\r\n".into(),
+        "/cookie" => whole("Set-Cookie: who=me; Path=/; HttpOnly\r\n", ""),
+        "/cookies" => whole("", &of("cookie")),
+        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+    };
+    let _ = channel.write_all(said.as_bytes());
+    // The other side may still be reading, and what it hasn't read is lost when this is closed.
+    let _ = channel.read(&mut piece);
+}
+
+#[test]
+fn a_page_talks_to_its_own_app() {
+    end_together();
+    look_out();
+    let channel = format!(r"\\.\pipe\bombers-link-test-{}", std::process::id());
+    app_at(&channel);
+    let saves = tempfile::tempdir().unwrap();
+    let app = App { title: "try", from: From::Program(Path::new(&channel)), saves: saves.path(), may_save_files: false };
+    let said = run(&app, &Way::Unseen { shut: true }).unwrap();
+    let expected = "done pieces=abc waited=false sent=POST,dräwing,https://app.bombers.example big=PUT,300000 moved=abc \
+                    gone=404 cookie=who=me slow=late";
+    assert_eq!(said, expected);
+    assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
 }

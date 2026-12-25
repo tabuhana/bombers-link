@@ -107,7 +107,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bombers-link"
+name = "bottle"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -710,6 +710,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ureq",
+ "window",
  "zip",
 ]
 

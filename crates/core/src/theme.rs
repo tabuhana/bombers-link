@@ -378,6 +378,7 @@ mod tests {
             rest: Vec::new(),
             tools: None,
             licence: Some("MIT".into()),
+            start: None,
         }
     }
 

@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 const ABOVE: &str = include_str!("above.js");
 const STEP: &str = include_str!("step.js");
+const LINE: &str = include_str!("line.js");
 
 pub struct Home {
     folder: PathBuf,
@@ -55,7 +56,8 @@ impl Home {
         // Beside Link itself, or one up from where a test runs.
         let channels = own.ancestors().skip(1).take(2).map(|at| at.join("channels.dll")).find(|file| file.is_file());
         let channels = fs::read(channels.context("a part of Link is missing: channels.dll")?)?;
-        for (name, now) in [("above.js", ABOVE.as_bytes()), ("step.js", STEP.as_bytes()), ("channels.dll", &channels)] {
+        let ours = [("above.js", ABOVE), ("step.js", STEP), ("line.js", LINE)].map(|(name, text)| (name, text.as_bytes()));
+        for (name, now) in ours.into_iter().chain([("channels.dll", &channels[..])]) {
             let file = folder.join(name);
             if fs::read(&file).ok().as_deref() != Some(now) {
                 fs::write(&file, now).with_context(|| format!("{} couldn't be written", file.display()))?;

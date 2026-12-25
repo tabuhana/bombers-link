@@ -1,7 +1,9 @@
-// A plain window that shows a finished app until Happy Mask does. The app gets its own files and its own saves, and
+// A plain window that shows a finished app until Happy Mask does. The page gets its own files, or the program of its own
+// that it belongs to, and its own saves, and
 // nothing else: no internet, no other program on this PC, no camera, no downloads, no other windows.
 
 mod file;
+mod line;
 mod page;
 
 use std::cell::Cell;
@@ -10,6 +12,7 @@ use std::path::Path;
 use std::sync::mpsc;
 
 use anyhow::{Context, Result};
+pub use line::{Asked, Line};
 use page::{ADDRESS, Page};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
@@ -37,10 +40,31 @@ const SHUT: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND\" --proxy-server=htt
 
 pub struct App<'a> {
     pub title: &'a str,
-    pub page: &'a Path,
+    pub from: From<'a>,
     pub saves: &'a Path,
     // One at a time, and only where the person says in Windows' own dialog.
     pub may_save_files: bool,
+}
+
+pub enum From<'a> {
+    // The folder of a finished page.
+    Folder(&'a Path),
+    // The channel of an app that is running in its box.
+    Program(&'a Path),
+}
+
+enum Source {
+    Page(Page),
+    Line(Line),
+}
+
+// What the web view gets to hear, wherever it came from.
+#[derive(Debug, Default)]
+pub struct Answer {
+    pub code: i32,
+    pub why: String,
+    pub heads: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 // Comes back when the window is closed.
@@ -76,7 +100,10 @@ thread_local! {
 }
 
 fn run(app: &App, way: &Way) -> Result<String> {
-    let page = Page::at(app.page).context("the app's page isn't there")?;
+    let source = match app.from {
+        From::Folder(folder) => Source::Page(Page::at(folder).context("the app's page isn't there")?),
+        From::Program(channel) => Source::Line(Line::at(channel)),
+    };
     std::fs::create_dir_all(app.saves)?;
     // SAFETY: all of it runs on this one thread, and everything handed to Windows lives until the window is gone.
     unsafe {
@@ -86,7 +113,7 @@ fn run(app: &App, way: &Way) -> Result<String> {
         let environment = environment(app.saves, way.is_shut()).context("Windows' web view couldn't be started")?;
         let controller = controller(&environment, window).context("Windows' web view couldn't be opened")?;
         let view = controller.CoreWebView2()?;
-        serve(&environment, &view, page, way.is_shut())?;
+        serve(&environment, &view, window, source, way.is_shut())?;
         if way.is_shut() {
             shut(&view)?;
             file::answer(&view, window, app.saves, app.may_save_files)?;
@@ -123,6 +150,7 @@ fn run(app: &App, way: &Way) -> Result<String> {
             DispatchMessageW(&message);
         }
         let said = title(&view);
+        line::hang_up();
         // Closing it is what makes it write the last saves down.
         VIEW.take();
         #[cfg(test)]
@@ -185,6 +213,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, one: WPARAM, two: LPA
                 let _ = view.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }),
             file::ASK => file::ask(window),
+            line::ANSWERED => line::answered(one.0),
             WM_CLOSE | WM_TIMER => PostQuitMessage(0),
             _ => return DefWindowProcW(window, message, one, two),
         }
@@ -226,8 +255,14 @@ unsafe fn controller(environment: &ICoreWebView2Environment, window: HWND) -> Re
     wait_with_pump(hear)??.context("it gave no answer")
 }
 
-// Answers every request itself: with a file of the page, or with nothing.
-unsafe fn serve(environment: &ICoreWebView2Environment, view: &ICoreWebView2, page: Page, shut: bool) -> Result<()> {
+// Answers every request itself: with a file of the page, with what the app says, or with nothing.
+unsafe fn serve(
+    environment: &ICoreWebView2Environment,
+    view: &ICoreWebView2,
+    window: HWND,
+    source: Source,
+    shut: bool,
+) -> Result<()> {
     let environment = environment.clone();
     unsafe {
         view.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
@@ -242,18 +277,42 @@ unsafe fn serve(environment: &ICoreWebView2Environment, view: &ICoreWebView2, pa
                 if !shut && !address.starts_with(ADDRESS) {
                     return Ok(());
                 }
-                let found = page.answer(&address);
-                let (code, why) = if found.is_some() { (200, w!("OK")) } else { (404, w!("Not here")) };
+                let found = match &source {
+                    Source::Page(page) => page.answer(&address),
+                    Source::Line(line) => match address.strip_prefix(ADDRESS) {
+                        Some(path) => return line::hand_on(&environment, line, window, asked, path),
+                        None => None,
+                    },
+                };
+                let (code, why) = if found.is_some() { (200, "OK") } else { (404, "Not here") };
                 let (body, kind) = found.unwrap_or_default();
-                let rules = if shut { format!("\r\nContent-Security-Policy: {RULES}") } else { String::new() };
-                let heads = format!("Content-Type: {kind}\r\nCache-Control: no-store{rules}");
-                let body = SHCreateMemStream(Some(&body));
-                asked.SetResponse(&environment.CreateWebResourceResponse(body.as_ref(), code, why, &HSTRING::from(heads))?)
+                let heads = vec![("Content-Type".into(), kind.into())];
+                respond(&environment, &asked, &Answer { code, why: why.into(), heads, body }, shut)
             })),
             &mut 0,
         )?;
     }
     Ok(())
+}
+
+// What an app says itself about what its page may do still counts. Ours comes on top, and the strictest wins.
+unsafe fn respond(
+    environment: &ICoreWebView2Environment,
+    asked: &ICoreWebView2WebResourceRequestedEventArgs,
+    answer: &Answer,
+    shut: bool,
+) -> windows::core::Result<()> {
+    let mut heads: Vec<_> = answer.heads.iter().map(|(name, value)| format!("{name}: {value}")).collect();
+    heads.push("Cache-Control: no-store".into());
+    if shut {
+        heads.push(format!("Content-Security-Policy: {RULES}"));
+    }
+    // SAFETY: Windows makes its own copy of the body.
+    unsafe {
+        let body = SHCreateMemStream(Some(&answer.body));
+        let (why, heads) = (HSTRING::from(&answer.why), HSTRING::from(heads.join("\r\n")));
+        asked.SetResponse(&environment.CreateWebResourceResponse(body.as_ref(), answer.code, &why, &heads)?)
+    }
 }
 
 unsafe fn shut(view: &ICoreWebView2) -> Result<()> {

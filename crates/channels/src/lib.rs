@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{CreateFileA, CreateFileW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-use windows_sys::Win32::System::Pipes::{CreateNamedPipeA, CreateNamedPipeW};
+use windows_sys::Win32::System::Pipes::{CreateNamedPipeA, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 // Node calls this when it has loaded the file, and hands on what it gets back.
@@ -123,7 +123,9 @@ macro_rules! made {
             wait: u32,
             who: *const SECURITY_ATTRIBUTES,
         ) -> HANDLE {
-            // SAFETY: what Node gave goes on to Windows, with only the name and the owner changed.
+            // Windows would let another PC in the house ask for a channel too.
+            let mode = mode | PIPE_REJECT_REMOTE_CLIENTS;
+            // SAFETY: what Node gave goes on to Windows, with only the name, the owner and that changed.
             unsafe {
                 let local = local_name(name);
                 let name = local.as_ref().map_or(name, |name| name.as_ptr());

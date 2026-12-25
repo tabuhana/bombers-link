@@ -19,5 +19,8 @@ toml.workspace = true
 ureq.workspace = true
 zip.workspace = true
 
+[dev-dependencies]
+window.workspace = true
+
 [lints]
 workspace = true
