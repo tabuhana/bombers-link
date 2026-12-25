@@ -1,6 +1,6 @@
 // A plain window that shows a finished app until Happy Mask does. The page gets its own files, or the program of its own
-// that it belongs to, and its own saves, and
-// nothing else: no internet, no other program on this PC, no camera, no downloads, no other windows.
+// that it belongs to, and its own saves, and nothing else: no internet, no other program on this PC, no camera, no other
+// windows. It can save a file to the PC only where the person says in Windows' own dialog.
 
 mod file;
 mod line;
