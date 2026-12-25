@@ -2,6 +2,8 @@
 // own files, or the program of its own that it belongs to, and its own saves, and nothing else: no internet, no other
 // program on this PC, no camera, no other windows. It can save a file to the PC only where the person says in Windows' own
 // dialog.
+//
+// Happy Mask builds against what is public here, straight from this folder. Its lead has to know before that changes.
 
 mod file;
 mod hold;
