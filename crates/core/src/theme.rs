@@ -359,6 +359,7 @@ mod tests {
 
     use super::*;
     use crate::files::tests::project;
+    use crate::icon::Icon;
 
     fn png() -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
@@ -379,6 +380,7 @@ mod tests {
             tools: None,
             licence: Some("MIT".into()),
             start: None,
+            icon: Icon::default(),
         }
     }
 

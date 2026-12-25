@@ -11,6 +11,7 @@ use crate::files::Files;
 use crate::gather::gather;
 use crate::get::GitHub;
 use crate::home::Home;
+use crate::icon::{self, Icon};
 use crate::kind::Kind;
 use crate::known::KnownList;
 use crate::look::What;
@@ -151,6 +152,8 @@ impl Link {
         let project = Project { files: &got.files(), folder, repo: app.repo, keeps_running };
         let built = build(&project, gathered, &node, &self.home, &app.box_name());
         let kept = built.and_then(|built| {
+            let drawn = icon::find(&built.page, keeps_running);
+            app.icon = Icon::of(drawn.as_ref());
             match built.start {
                 Some((start, times)) => {
                     app.start = Some(start);
@@ -158,6 +161,7 @@ impl Link {
                 }
                 None => self.home.keep(&app, &built.page)?,
             }
+            self.home.keep_icon(&app, drawn.as_ref())?;
             self.home.keep_licence(&app, &got.files())
         });
         self.home.tidy()?;

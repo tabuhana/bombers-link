@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use closed::{Closed, Running};
 
 use crate::apps::App;
@@ -17,7 +17,7 @@ use crate::home::Home;
 
 const LONGEST: Duration = Duration::from_secs(60);
 // Some write down what was made only a while after it was made.
-const AFTER: Duration = Duration::from_secs(12);
+pub const AFTER: Duration = Duration::from_secs(12);
 const ALL_IN_USE: i32 = 231;
 
 pub struct Program {
@@ -58,14 +58,16 @@ pub fn start(home: &Home, app: &App) -> Result<Program> {
     loop {
         if let Some(code) = running.ended(Duration::from_millis(50))? {
             let said = String::from_utf8_lossy(&fs::read(&says)?).into_owned();
-            bail!("{} stopped while it was starting ({code}). It said:\n{}", app.name, last(&said));
+            return Err(anyhow!("it said:\n{}", last(&said)))
+                .context(format!("{} stopped while it was starting ({code})", app.name));
         }
         match File::options().read(true).write(true).open(&line) {
             Ok(_) => return Ok(Program { line, running }),
             Err(error) if error.raw_os_error() == Some(ALL_IN_USE) => return Ok(Program { line, running }),
             Err(_) if began.elapsed() > LONGEST => {
                 let said = String::from_utf8_lossy(&fs::read(&says)?).into_owned();
-                bail!("{} still wasn't ready after a minute, so it was stopped. It said:\n{}", app.name, last(&said));
+                let why = format!("{} still wasn't ready after a minute, so it was stopped", app.name);
+                return Err(anyhow!("it said:\n{}", last(&said))).context(why);
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
@@ -73,6 +75,10 @@ pub fn start(home: &Home, app: &App) -> Result<Program> {
 }
 
 impl Program {
+    pub fn has_ended(&self) -> Result<bool> {
+        Ok(self.running.ended(Duration::ZERO)?.is_some())
+    }
+
     // Once its window has closed. Everything of it has ended when this comes back.
     pub fn finish(self) -> Result<()> {
         self.running.wait(AFTER)?;

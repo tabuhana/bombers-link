@@ -4,12 +4,25 @@ Link takes a GitHub link and turns what is there into an app that opens in Bombe
 looks after every app added that way. Windows only, in Rust. The brief, with the user's
 words and the plan: `../docs/features/link.md`.
 
-It is a library with a typed command on top, so Bombers (`../brain`) can ask it for the
-same things. It works whole without Bombers. Happy Mask (`../happy-mask`) will show the
-finished app; until then a plain web view window of our own does. Neither needs to know
-how an app was made.
+It is a library with a typed command on top, `bottle`, so Bombers (`../brain`) can ask it
+for the same things. It works whole without Bombers. An app opens in a plain window of our
+own, or in a pane of Happy Mask (`../happy-mask`). Neither needs to know how an app was made.
 
-**Where it is: nothing is built yet.** This file says what is so; change it as pieces land.
+**What works:** web projects that become a page, Node programs that have a page and keep
+running, and Omarchy themes. Python is next. This file says what is so; change it as pieces
+land.
+
+## The crates
+
+- `core` (package `link`): everything from the link to the finished app, its icon, the list,
+  and running a program. `recipes.rs` has the few changes that a known project needs.
+- `cli` (package `bottle`): the typed command. `list --json`, `open --json` and the hidden
+  `hold` are for Bombers and Happy Mask, whose sides are written against their shape.
+- `closed`: the box, an AppContainer. No network, and only the folders it is given.
+- `channels`: goes into Node in the box, so that it listens at a Windows channel and not at
+  a port.
+- `window`: the closed web view. `view.rs` holds its rules, for our own window (`lib.rs`) and
+  for a pane in another program's (`pane.rs`) alike.
 
 ## The steps, always in this order
 
@@ -18,8 +31,8 @@ get        one exact version, as a zip from GitHub. No git, so nothing of a repo
 look       what kind it is, what it needs, where it saves
 check      the repo first, then the packages it uses, both before anything has run
            -- the person says yes here --
-build      with tools from our own folder, then only the finished page is kept
-open       the page, with its saves
+build      in the box, with tools from our own folder, then only what is needed is kept
+open       the page, with its saves. A program runs in the box as long as it is open
 ```
 
 ## Rules
@@ -36,7 +49,14 @@ open       the page, with its saves
 - Updating or removing an app never touches its saves. Removing asks about them.
 - Nothing is installed on the PC itself.
 - An app gets none of the PC's own settings and keys passed on when it is built.
-- `LINK_HOME` points a try of Link somewhere else. Tests always set it.
+- The page of an app reaches its own files or its own program, and nothing else: no internet,
+  no other program on this PC, no camera, no new windows. It saves a file to the PC only
+  where the person says in Windows' own dialog, and never a program.
+- Of a theme only colours, pictures, its licence and words about them are taken. Nothing in
+  one runs.
+- `LINK_HOME` points a try of Link somewhere else, and `BOMBERS_HOME` does that for the themes.
+  Tests always set it.
+- `home/` here holds the user's own apps and what they saved. Never try anything there.
 
 ## Working here
 
@@ -44,6 +64,9 @@ open       the page, with its saves
   this PC for the first time only after they have been told what was found and said yes.
 - One heavy job at a time on this PC: ask Conductor for a GO before a full build or a long
   test. Checks run together, after the edits.
+- Checks: `/bin/bash scripts/check.sh`. The two whole-life tests build for real, take about a
+  minute and need the Node versions from a `LINK_HOME`: `cargo test -p link -- --ignored`.
+- A test never shows a window, makes a sound or listens anywhere but at 127.0.0.1.
 - No comments except a short why. Small files, plain names, nothing nobody asked for.
 - Line endings are LF (`.gitattributes`).
 - Never use the user's real name in code, comments or commits.

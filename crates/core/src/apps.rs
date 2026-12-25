@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use crate::build::{Start, Times, copy, files};
 use crate::files::Files;
 use crate::get::Version;
 use crate::home::Home;
+use crate::icon::{self, Drawn, Icon};
 use crate::theme::is_licence;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +41,25 @@ pub struct App {
     // For one that keeps running while it is open. The others are only a page.
     #[serde(default)]
     pub start: Option<Start>,
+    #[serde(default, skip_serializing_if = "Icon::is_not_looked_for")]
+    pub icon: Icon,
+}
+
+// What another program gets to know about an app, such as Bombers for its menu.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Listed {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub day: String,
+    pub keeps_running: bool,
+    pub icon: Option<Shown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Shown {
+    pub file: PathBuf,
+    pub size: u32,
 }
 
 impl App {
@@ -61,6 +81,7 @@ impl App {
             tools: Some(tools.into()),
             licence: None,
             start: None,
+            icon: Icon::default(),
         }
     }
 
@@ -147,6 +168,17 @@ impl Home {
         Ok(file)
     }
 
+    // As above, for one that may only be open once. One that was just closed is still busy saving for a moment.
+    pub fn while_alone(&self, app: &App, patience: Duration) -> Result<File> {
+        let began = Instant::now();
+        loop {
+            match self.while_closed(app) {
+                Err(_) if began.elapsed() < patience => thread::sleep(Duration::from_millis(100)),
+                done => return done,
+            }
+        }
+    }
+
     // Held while anything is added, updated or removed: they share tools and can't tidy up under each other.
     pub fn while_busy(&self) -> Result<File> {
         let file = self.lock("link itself")?;
@@ -201,8 +233,59 @@ impl Home {
             let _ = aside(&old, &now);
             return Err(error).context("the finished page couldn't be put in place");
         }
-        fs::write(folder.join("app.json"), serde_json::to_string_pretty(app)?)?;
+        self.write_down(app)?;
         clear(&old)
+    }
+
+    fn write_down(&self, app: &App) -> Result<()> {
+        // Whole or not at all: without it the app is gone from the list.
+        let folder = self.app(&app.id);
+        let new = folder.join("app.json.new");
+        fs::write(&new, serde_json::to_string_pretty(app)?)?;
+        Ok(fs::rename(new, folder.join("app.json"))?)
+    }
+
+    fn icon(&self, app: &App) -> PathBuf {
+        self.app(&app.id).join("icon.png")
+    }
+
+    // Its own picture, or none when it has none any more.
+    pub fn keep_icon(&self, app: &App, drawn: Option<&Drawn>) -> Result<()> {
+        let file = self.icon(app);
+        match drawn {
+            Some(drawn) => Ok(fs::write(file, &drawn.png)?),
+            None if file.exists() => Ok(fs::remove_file(file)?),
+            None => Ok(()),
+        }
+    }
+
+    // The apps that can be opened.
+    pub fn listed(&self) -> Result<Vec<Listed>> {
+        let mut apps: Vec<_> = self.all()?.into_iter().filter(|app| self.is_there(app)).collect();
+        if apps.iter().any(|app| app.icon.is_not_looked_for()) {
+            // While Link is busy with one of them it can wait for the next time.
+            if let Ok(_busy) = self.while_busy() {
+                for app in apps.iter_mut().filter(|app| app.icon.is_not_looked_for()) {
+                    let drawn = icon::find(&self.page(app), app.start.is_some());
+                    app.icon = Icon::of(drawn.as_ref());
+                    self.keep_icon(app, drawn.as_ref())?;
+                    self.write_down(app)?;
+                }
+            }
+        }
+        let shown = |app: &App| {
+            let (Icon::Size(size), file) = (app.icon, self.icon(app)) else { return None };
+            file.is_file().then_some(Shown { file, size })
+        };
+        let listed = apps.into_iter().map(|app| Listed {
+            icon: shown(&app),
+            keeps_running: app.start.is_some(),
+            id: app.id,
+            name: app.name,
+            owner: app.owner,
+            day: app.day,
+        });
+        Ok(listed.collect())
     }
 
     // Its maker's terms stay with it, whatever becomes of the rest.
@@ -236,9 +319,10 @@ impl Home {
         for left in [gone, folder.join("licence"), folder.join("page.new"), folder.join("page.old")] {
             clear(&left)?;
         }
-        let says = self.says(app);
-        if says.exists() {
-            fs::remove_file(says)?;
+        for left in [self.says(app), self.icon(app)] {
+            if left.exists() {
+                fs::remove_file(left)?;
+            }
         }
         Ok(())
     }
@@ -485,6 +569,40 @@ mod tests {
         assert!(home.while_open(&app("You", "1")).is_ok());
         drop(changing);
         assert!(home.while_open(&one).is_ok());
+    }
+
+    // One from before Link looked for pictures gets its own when somebody asks.
+    #[test]
+    fn what_bombers_gets_to_know() {
+        let folder = tempfile::tempdir().unwrap();
+        let (home, page) = home(folder.path());
+        let one = app("Me", "1");
+        assert!(!fs::read_to_string(home.app(&one.id).join("app.json")).unwrap().contains("icon"));
+        let listed = Listed {
+            id: one.id.clone(),
+            name: "Art.App".into(),
+            owner: "Me".into(),
+            day: "2025-10-15".into(),
+            keeps_running: false,
+            icon: None,
+        };
+        let busy = home.while_busy().unwrap();
+        assert_eq!(home.listed().unwrap(), std::slice::from_ref(&listed));
+        assert!(home.find_app(&one.id).unwrap().icon.is_not_looked_for());
+        drop(busy);
+        assert_eq!(home.listed().unwrap(), std::slice::from_ref(&listed));
+        assert_eq!(home.find_app(&one.id).unwrap().icon, Icon::None);
+
+        image::RgbaImage::from_pixel(20, 20, image::Rgba([9; 4])).save(page.join("favicon.ico")).unwrap();
+        home.keep(&one, &page).unwrap();
+        let shown = home.listed().unwrap().remove(0);
+        let file = home.app(&one.id).join("icon.png");
+        assert_eq!(shown, Listed { icon: Some(Shown { file: file.clone(), size: 20 }), ..listed });
+        let said = serde_json::to_value(&shown).unwrap();
+        assert_eq!((said["icon"]["size"].as_u64(), said["keeps_running"].as_bool()), (Some(20), Some(false)));
+
+        home.remove(&one, false).unwrap();
+        assert!(!file.exists() && home.listed().unwrap().is_empty());
     }
 
     #[test]

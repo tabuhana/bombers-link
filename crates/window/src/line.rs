@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PWSTR};
 
+use crate::Answer;
 use crate::page::ADDRESS;
-use crate::{Answer, respond, text};
+use crate::view::{respond, text};
 
 pub const ANSWERED: u32 = WM_APP + 2;
 
@@ -171,6 +172,7 @@ fn read(from: &mut impl BufRead, only_head: bool) -> io::Result<Answer> {
 }
 
 struct Waiting {
+    own: isize,
     asked: ICoreWebView2WebResourceRequestedEventArgs,
     later: ICoreWebView2Deferral,
     environment: ICoreWebView2Environment,
@@ -179,44 +181,51 @@ struct Waiting {
 thread_local! {
     static WAITING: RefCell<HashMap<usize, Waiting>> = RefCell::new(HashMap::new());
 }
-static ANSWERS: Mutex<Option<HashMap<usize, Answer>>> = Mutex::new(None);
+static ANSWERS: Mutex<Option<HashMap<usize, io::Result<Answer>>>> = Mutex::new(None);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 
 // An app may take long over an answer on purpose, so each is waited for apart and the window goes on.
 pub unsafe fn hand_on(
     environment: &ICoreWebView2Environment,
     line: &Line,
-    window: HWND,
+    own: HWND,
     asked: ICoreWebView2WebResourceRequestedEventArgs,
     path: &str,
 ) -> windows::core::Result<()> {
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (line, window) = (line.clone(), window.0 as isize);
+    let (line, own) = (line.clone(), own.0 as isize);
     let path = format!("/{}", path.split('#').next().unwrap_or_default());
     // SAFETY: all of it comes from the web view on this thread. Only plain text goes to the other one.
     unsafe {
         let what = Asked { method: text(|to| asked.Request()?.Method(to)), path, heads: said(&asked)?, body: sent(&asked) };
         let later = asked.GetDeferral()?;
-        WAITING.with_borrow_mut(|all| all.insert(number, Waiting { asked, later, environment: environment.clone() }));
+        WAITING.with_borrow_mut(|all| all.insert(number, Waiting { own, asked, later, environment: environment.clone() }));
         thread::spawn(move || {
-            let answer = line.ask(&what).unwrap_or_else(|error| Answer {
-                code: 502,
-                why: "No answer".into(),
-                heads: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
-                body: format!("The app didn't answer: {error}").into_bytes(),
-            });
-            ANSWERS.lock().unwrap_or_else(|left| left.into_inner()).get_or_insert_default().insert(number, answer);
+            let answer = line.ask(&what);
+            answers().get_or_insert_default().insert(number, answer);
             // The window may be gone by now, and then nobody is waiting.
-            let _ = PostMessageW(Some(HWND(window as *mut _)), ANSWERED, WPARAM(number), LPARAM(0));
+            if PostMessageW(Some(HWND(own as *mut _)), ANSWERED, WPARAM(number), LPARAM(0)).is_err() {
+                answers().as_mut().and_then(|all| all.remove(&number));
+            }
         });
     }
     Ok(())
 }
 
+fn answers() -> MutexGuard<'static, Option<HashMap<usize, io::Result<Answer>>>> {
+    ANSWERS.lock().unwrap_or_else(|left| left.into_inner())
+}
+
 pub fn answered(number: usize) {
-    let answer = ANSWERS.lock().unwrap_or_else(|left| left.into_inner()).as_mut().and_then(|all| all.remove(&number));
+    let answer = answers().as_mut().and_then(|all| all.remove(&number));
     let waiting = WAITING.with_borrow_mut(|all| all.remove(&number));
     let (Some(answer), Some(waiting)) = (answer, waiting) else { return };
+    let answer = answer.unwrap_or_else(|error| Answer {
+        code: 502,
+        why: "No answer".into(),
+        heads: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+        body: format!("The app didn't answer: {error}").into_bytes(),
+    });
     // SAFETY: it came from the web view on this thread, which waits for it.
     unsafe {
         let _ = respond(&waiting.environment, &waiting.asked, &answer, true);
@@ -225,9 +234,10 @@ pub fn answered(number: usize) {
 }
 
 // Before the web view is closed: what is still waited for then is never going to be shown.
-pub fn hang_up() {
-    let all = WAITING.with_borrow_mut(std::mem::take);
-    for one in all.into_values() {
+pub fn hang_up(own: HWND) {
+    let own = own.0 as isize;
+    let gone: Vec<_> = WAITING.with_borrow_mut(|all| all.extract_if(|_, one| one.own == own).collect());
+    for (_, one) in gone {
         // SAFETY: as in `answered`.
         let _ = unsafe { one.later.Complete() };
     }

@@ -10,6 +10,7 @@ pub mod findings;
 pub mod gather;
 pub mod get;
 pub mod home;
+pub mod icon;
 pub mod inside;
 pub mod kind;
 pub mod known;

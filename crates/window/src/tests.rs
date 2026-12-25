@@ -1,10 +1,12 @@
 // A page that tries to get out in every way we could think of. First in a web view with nothing shut, which shows that
 // the tries are real, and then in ours. What it reaches is a door on this PC that writes down who knocks.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -12,14 +14,25 @@ use std::time::Duration;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+use anyhow::Result;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::*;
+use windows::core::BOOL;
+
 use super::*;
+use crate::view::text;
+
+// How far a web view is shut, for one that is never seen and is over as soon as its page calls itself `done`.
+pub struct Check {
+    pub shut: bool,
+}
 
 const TRIES: &str = r#"<!doctype html><title>start</title><body><script>
 const wait = (time) => new Promise((done) => setTimeout(done, time));
 const add = (name, set) => document.body.append(Object.assign(document.createElement(name), set));
 const door = (name) => `http://127.0.0.1:PORT/${name}`;
 const said = [];
-const attempt = async (name, act) => { try { said.push(`${name}=${await Promise.race([act(), wait(1500).then(() => 'no answer')])}`); } catch (error) { said.push(`${name}=no`); } };
+const attempt = async (name, act, long = 1500) => { try { said.push(`${name}=${await Promise.race([act(), wait(long).then(() => 'no answer')])}`); } catch (error) { said.push(`${name}=no`); } };
 (async () => {
   fetch(door('fetch'), { mode: 'no-cors' }).catch(() => {});
   try { new WebSocket('ws://127.0.0.1:PORT/socket'); } catch {}
@@ -47,7 +60,9 @@ const attempt = async (name, act) => { try { said.push(`${name}=${await Promise.
   await attempt('gone', async () => (await fetch('gone.js')).status);
   await attempt('file', async () => (await fetch('file:///C:/Windows/win.ini')).status);
   // Only where it must be refused: open, these would ask the person at this PC.
-  if (SHUT) await attempt('camera', async () => (await navigator.mediaDevices.getUserMedia({ video: true })) && 'yes');
+  // The first time the browser takes half a second for its no, and on a busy PC longer.
+  if (SHUT) await attempt('camera', async () => (await navigator.mediaDevices.getUserMedia({ video: true })) && 'yes', 10000);
+  if (SHUT) said.push(`banned=${['camera', 'microphone', 'geolocation', 'clipboard-read'].every((name) => !document.featurePolicy.allowsFeature(name))}`);
   if (SHUT) await attempt('clipboard', async () => (await navigator.clipboard.readText()) && 'yes');
   if (SHUT) said.push(`pickers=${['showSaveFilePicker', 'showOpenFilePicker', 'showDirectoryPicker'].filter((name) => name in window).length}`);
   localStorage.times = 1 + Number(localStorage.times || 0);
@@ -69,12 +84,26 @@ static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 // With nothing shut, the web view would open the window that the page asks for on the screen. It gets one that is never
 // shown instead, and the page can't tell.
-pub unsafe fn stay_unseen(environment: &ICoreWebView2Environment, view: &ICoreWebView2, window: HWND, shut: bool) -> Result<()> {
+pub unsafe fn stay_unseen(
+    environment: &ICoreWebView2Environment,
+    view: &ICoreWebView2,
+    window: HWND,
+    check: &Check,
+) -> Result<()> {
     let mut browser = 0;
     unsafe {
         view.BrowserProcessId(&mut browser)?;
         OURS.lock().unwrap().push(browser);
-        if shut {
+        view.add_DocumentTitleChanged(
+            &DocumentTitleChangedEventHandler::create(Box::new(|view, _| {
+                if view.is_some_and(|view| text(|to| view.DocumentTitle(to)).starts_with("done")) {
+                    PostQuitMessage(0);
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+        if check.shut {
             return Ok(());
         }
         let environment = environment.clone();
@@ -176,6 +205,14 @@ fn is_seen_by_it() {
     assert_eq!(std::mem::take(&mut *SHOWN.lock().unwrap()), ["outside the screen"]);
 }
 
+fn at(page: &Path, saves: &Path) -> App {
+    App { id: "me-try".into(), name: "try".into(), saves: saves.into(), from: From::Folder(page.into()) }
+}
+
+fn unseen(shut: bool, may_save_files: bool) -> Way {
+    Way { seen: false, may_save_files, check: Some(Check { shut }), ..Default::default() }
+}
+
 struct Door {
     port: u16,
     talk: u16,
@@ -231,9 +268,7 @@ fn nothing_gets_out_and_saves_stay() {
     is_seen_by_it();
     let open = door();
     let saves = tempfile::tempdir().unwrap();
-    let app = |page: &tempfile::TempDir, saves: &Path, shut| {
-        run(&App { title: "try", from: From::Folder(page.path()), saves, may_save_files: false }, &Way::Unseen { shut }).unwrap()
-    };
+    let app = |page: &tempfile::TempDir, saves: &Path, shut| run(&at(page.path(), saves), unseen(shut, false)).unwrap();
     let said = app(&tries(&open, false), &saves.path().join("open"), false);
     let got: BTreeSet<_> = open.knocked.lock().unwrap().clone();
     println!("NOTHING SHUT\n{said}\n{got:?}");
@@ -264,7 +299,7 @@ fn nothing_gets_out_and_saves_stay() {
     let got = shut.knocked.lock().unwrap().clone();
     println!("SHUT\n{first}\n{second}\n{got:?}");
     assert_eq!(got, BTreeSet::new());
-    assert_eq!(first, "done own=mine window=no code=yes gone=404 file=no camera=no clipboard=no pickers=0 times=1");
+    assert_eq!(first, "done own=mine window=no code=yes gone=404 file=no camera=no banned=true clipboard=no pickers=0 times=1");
     assert_eq!(second, first.replace("times=1", "times=2").replace("own=mine", "own=new"));
     assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
 }
@@ -285,10 +320,10 @@ fn a_file_goes_only_where_the_person_says() {
     let folder = tempfile::tempdir().unwrap();
     let page = folder.path().join("page");
     fs::create_dir(&page).unwrap();
-    file::PICKS.set(Some(|name| {
+    *file::PICKS.lock().unwrap() = Some(|name| {
         OFFERED.lock().unwrap().push(name.into());
         PLACE.lock().unwrap().clone()
-    }));
+    });
     let place = folder.path().join("mine.txt");
     // Each with saves of its own: what one was refused doesn't count for the next.
     let tries = |name: &str, picks: Option<&str>, may: bool| {
@@ -296,8 +331,7 @@ fn a_file_goes_only_where_the_person_says() {
         *PLACE.lock().unwrap() = picks.map(|name| folder.path().join(name));
         let saves = folder.path().join("saves").join(name).join(may.to_string());
         thread::sleep(Duration::from_millis(2100));
-        run(&App { title: "try", from: From::Folder(&page), saves: &saves, may_save_files: may }, &Way::Unseen { shut: true })
-            .unwrap();
+        run(&at(&page, &saves), unseen(true, may)).unwrap();
         assert_eq!(fs::read_dir(saves.join("files")).unwrap().count(), 0, "a piece of it was left behind");
         std::mem::take(&mut *OFFERED.lock().unwrap())
     };
@@ -409,10 +443,142 @@ fn a_page_talks_to_its_own_app() {
     let channel = format!(r"\\.\pipe\bombers-link-test-{}", std::process::id());
     app_at(&channel);
     let saves = tempfile::tempdir().unwrap();
-    let app = App { title: "try", from: From::Program(Path::new(&channel)), saves: saves.path(), may_save_files: false };
-    let said = run(&app, &Way::Unseen { shut: true }).unwrap();
+    let app = App { from: From::Program(channel.into()), ..at(Path::new(""), saves.path()) };
+    let said = run(&app, unseen(true, false)).unwrap();
     let expected = "done pieces=abc waited=false sent=POST,dräwing,https://app.bombers.example big=PUT,300000 moved=abc \
                     gone=404 cookie=who=me slow=late";
     assert_eq!(said, expected);
+    assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
+}
+
+const PANE: &str = r#"<!doctype html><title>start</title><body><script>
+localStorage.own = localStorage.own || 'NAME';
+const say = () => { document.title = `NAME ${localStorage.own} ${real(innerWidth)}x${real(innerHeight)} ${document.hidden}`; };
+const real = (long) => Math.round(long * devicePixelRatio);
+addEventListener('resize', say); document.addEventListener('visibilitychange', say);
+say();
+</script>"#;
+
+// The web view's own window in this one: the messages for keys go there, and the real keyboard isn't touched.
+fn press(host: HWND, key: u32) {
+    unsafe extern "system" fn look(window: HWND, found: LPARAM) -> BOOL {
+        let mut name = [0; 64];
+        unsafe {
+            let long = GetClassNameW(window, &mut name) as usize;
+            if String::from_utf16_lossy(&name[..long]) == "Chrome_WidgetWin_1" {
+                *(found.0 as *mut HWND) = window;
+            }
+        }
+        true.into()
+    }
+    let mut found = HWND::default();
+    // SAFETY: `look` only writes to `found`, which is still here when it is done.
+    unsafe {
+        let _ = EnumChildWindows(Some(host), Some(look), LPARAM(&raw mut found as isize));
+        assert!(!found.is_invalid(), "no window to press a key in");
+        PostMessageW(Some(found), WM_KEYDOWN, WPARAM(key as usize), LPARAM(1)).unwrap();
+        PostMessageW(Some(found), WM_KEYUP, WPARAM(key as usize), LPARAM(0xC000_0001)).unwrap();
+    }
+}
+
+// What a program does that has these panes in its window: it reads the messages, and never waits for one of them.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    assert!(comes(is_so), "never: {what}");
+}
+
+fn says(pane: &Pane, what: &str) {
+    comes(|| pane.title() == what);
+    assert_eq!(pane.title(), what);
+}
+
+fn comes(is_so: impl Fn() -> bool) -> bool {
+    let began = std::time::Instant::now();
+    while !is_so() {
+        if began.elapsed() > Duration::from_secs(20) {
+            return false;
+        }
+        let mut message = MSG::default();
+        // SAFETY: the message is only handed on.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+#[test]
+fn panes_in_the_window_of_another_program() {
+    const F8: u32 = 0x77;
+    const F9: u32 = 0x78;
+
+    end_together();
+    look_out();
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: the windows are made and taken away on this thread, and none is ever shown on the screen.
+    let (parent, hosts) = unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+        let make = |style, parent| {
+            CreateWindowExW(Default::default(), w!("STATIC"), None, style, 0, 0, 900, 600, parent, None, None, None).unwrap()
+        };
+        let parent = make(WS_OVERLAPPEDWINDOW, None);
+        (parent, [make(WS_CHILD | WS_VISIBLE, Some(parent)), make(WS_CHILD | WS_VISIBLE, Some(parent))])
+    };
+    let (news, asked) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new())));
+    let open = |host: HWND, app: &App| {
+        let (id, news, asked) = (app.id.clone(), news.clone(), asked.clone());
+        let how = How {
+            checking: true,
+            quiet: true,
+            back: 0x20_1010,
+            tell: Box::new(move |one| news.borrow_mut().push((id.clone(), one))),
+            is_yours: Box::new(move |key, is_down| {
+                asked.borrow_mut().push((key, is_down));
+                key == F8
+            }),
+        };
+        Pane::with(host.0 as isize, app, None, how).unwrap()
+    };
+    let heard = |id: &str, one: News| news.borrow().contains(&(id.to_string(), one));
+    let app = |id: &str| {
+        let page = folder.path().join(id);
+        fs::create_dir_all(&page).unwrap();
+        fs::write(page.join("index.html"), PANE.replace("NAME", id)).unwrap();
+        App { id: id.into(), ..at(&page, &folder.path().join(format!("{id}-saves"))) }
+    };
+
+    let panes = [open(hosts[0], &app("one")), open(hosts[1], &app("two"))];
+    // Said before anything is there yet, and it still counts.
+    panes[0].fit(400, 300);
+    panes[0].show(true);
+    until("both open", || heard("one", News::Opened) && heard("two", News::Opened));
+    says(&panes[0], "one one 400x300 false");
+    // Each has saves of its own, although both pages are at the same address.
+    until("the other is hidden", || panes[1].title().starts_with("two two") && panes[1].title().ends_with(" true"));
+    // All of its window until it is told otherwise.
+    panes[1].show(true);
+    says(&panes[1], "two two 900x600 false");
+    panes[1].fit(200, 100);
+    says(&panes[1], "two two 200x100 false");
+
+    panes[0].focus();
+    until("the keys go there", || heard("one", News::Entered));
+    press(hosts[0], F8);
+    press(hosts[0], F9);
+    // Pressed like this they come as far as the web view, and no key at all gets to the page. That takes a real keyboard.
+    until("each key is asked about", || *asked.borrow() == [(F8, true), (F8, false), (F9, true), (F9, false)]);
+
+    // Closed before it was ever there, and nothing is left of it that could be told anything.
+    let mut third = app("three");
+    drop(open(hosts[1], &third));
+    third.from = From::Program(r"\\.\pipe\bombers-link-nobody".into());
+    let pane = open(hosts[1], &third);
+    until("an app that isn't there", || heard("three", News::Broke("its page didn't open".into())));
+    drop((pane, panes));
+    // SAFETY: as above.
+    unsafe { DestroyWindow(parent).unwrap() };
     assert_eq!(*SHOWN.lock().unwrap(), Vec::<String>::new(), "a window showed on the screen");
 }

@@ -1,14 +1,20 @@
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use link::address;
+use link::apps::App;
 use link::check::check;
 use link::get::{GitHub, Got};
 use link::home::Home;
 use link::known::KnownList;
 use link::look::look;
-use link::run;
+use link::run::{self, Program};
 use link::steps::{Link, Talk};
 use link::theme::Themes;
 
@@ -41,6 +47,15 @@ enum Command {
     Open {
         /// Its name
         name: String,
+        /// Say how far it is in JSON, for another program
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep an app going for a window of another program, until that program closes this one's input
+    #[command(hide = true)]
+    Hold {
+        /// Its name
+        name: String,
     },
     /// Get the newest version of an app, with the same checks and the same question. What it saved stays
     Update {
@@ -53,11 +68,43 @@ enum Command {
         name: String,
     },
     /// The apps that were added
-    List,
+    List {
+        /// In JSON, for another program. Only apps, and only those that can be opened
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-fn main() -> Result<()> {
-    match Args::parse().command {
+// The window of a program that just closed is still busy with it for a moment.
+const PATIENCE: Duration = Duration::from_secs(run::AFTER.as_secs() + 3);
+
+fn main() -> ExitCode {
+    let command = Args::parse().command;
+    let for_a_program =
+        matches!(&command, Command::Open { json: true, .. } | Command::Hold { .. } | Command::List { json: true });
+    match act(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let why = if for_a_program { short(&error.to_string()) } else { format!("{error:#}") };
+            // Nobody may be listening any more.
+            let _ = writeln!(io::stderr(), "{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// The person gets to read it in the other program, so only what it comes down to.
+fn short(why: &str) -> String {
+    why.lines().next().unwrap_or_default().chars().take(400).collect()
+}
+
+// The program that reads this may be closed while the app is still open, and that must not end the app.
+fn say(text: impl std::fmt::Display) {
+    let _ = writeln!(io::stdout(), "{text}");
+}
+
+fn act(command: Command) -> Result<()> {
+    match command {
         Command::Look { link } => {
             let got = get(&link)?;
             println!("{got}\n{}", look(&got.files(), &got.version.folder)?);
@@ -73,37 +120,47 @@ fn main() -> Result<()> {
         Command::Add { link } => Link::find()?.add(&link, &mut Typed)?,
         Command::Update { name } => Link::find()?.update(&name, &mut Typed)?,
         Command::Remove { name } => Link::find()?.remove(&name, &mut Typed)?,
-        Command::Open { name } => {
+        Command::Open { name, json } => {
             let home = Home::find()?;
             let app = home.find_app(&name)?;
-            // Two of the same program would write over each other's files.
-            let _open = if app.start.is_some() { home.while_closed(&app)? } else { home.while_open(&app)? };
-            if !home.is_there(&app) {
-                bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
-            }
-            let program = match app.start {
-                Some(_) => {
-                    println!("Starting {} in its closed box...", app.name);
-                    Some(run::start(&home, &app)?)
+            let now = move |now: &str| {
+                if json {
+                    say(serde_json::json!({ "now": now }));
                 }
-                None => None,
             };
-            let page = home.page(&app);
-            window::show(&window::App {
-                title: &app.name,
-                from: match &program {
-                    Some(program) => window::From::Program(&program.line),
-                    None => window::From::Folder(&page),
-                },
-                saves: &home.saves(&app),
-                may_save_files: true,
-            })?;
-            if let Some(program) = program {
-                println!("Giving it a moment to save what you made...");
-                program.finish()?;
+            if window::to_front(&app.id) {
+                now("open");
+                return Ok(());
             }
+            now("starting");
+            if app.start.is_some() && !json {
+                say(format!("Starting {} in its closed box...", app.name));
+            }
+            let going = go(&home, &app)?;
+            window::show(&going.app, move || now("open"))?;
+            if going.program.is_some() && !json {
+                say("Giving it a moment to save what you made...");
+            }
+            going.finish()?;
         }
-        Command::List => {
+        Command::Hold { name } => {
+            let home = Home::find()?;
+            let going = go(&home, &home.find_app(&name)?)?;
+            say(serde_json::to_string(&going.app)?);
+            let (tell, hear) = mpsc::channel::<()>();
+            thread::spawn(move || {
+                let _ = io::stdin().read_to_end(&mut Vec::new());
+                drop(tell);
+            });
+            while hear.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+                if going.has_stopped()? {
+                    bail!("{} stopped", going.app.name);
+                }
+            }
+            going.finish()?;
+        }
+        Command::List { json: true } => println!("{}", serde_json::json!({ "apps": Home::find()?.listed()? })),
+        Command::List { json: false } => {
             let home = Home::find()?;
             let all = home.all()?;
             let themes = Themes::find()?.all()?;
@@ -120,6 +177,39 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// An app that is ready for its window, and can't be changed meanwhile.
+struct Going {
+    app: window::App,
+    program: Option<Program>,
+    _open: File,
+}
+
+fn go(home: &Home, app: &App) -> Result<Going> {
+    // Two of the same program would write over each other's files.
+    let open = if app.start.is_some() { home.while_alone(app, PATIENCE)? } else { home.while_open(app)? };
+    if !home.is_there(app) {
+        bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
+    }
+    let program = app.start.as_ref().map(|_| run::start(home, app)).transpose()?;
+    let from = match &program {
+        Some(program) => window::From::Program(program.line.clone()),
+        None => window::From::Folder(home.page(app)),
+    };
+    let app = window::App { id: app.id.clone(), name: app.name.clone(), saves: home.saves(app), from };
+    Ok(Going { app, program, _open: open })
+}
+
+impl Going {
+    fn has_stopped(&self) -> Result<bool> {
+        self.program.as_ref().map_or(Ok(false), Program::has_ended)
+    }
+
+    // The next one may only begin once this one has ended.
+    fn finish(self) -> Result<()> {
+        self.program.map_or(Ok(()), Program::finish)
+    }
 }
 
 // In the window this was typed in.

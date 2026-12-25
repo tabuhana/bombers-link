@@ -312,6 +312,8 @@ fn a_whole_life_of_one_that_keeps_running() {
     link.add("https://github.com/Me/Board", &mut yes).unwrap();
     println!("{}", yes.heard);
     assert!(yes.heard.contains("only its own window can reach it"));
+    let listed = link.home.listed().unwrap();
+    assert!(listed.len() == 1 && listed[0].keeps_running && listed[0].icon.is_none());
     // Building was part of how it starts, and it is done once.
     assert_eq!(find().start.unwrap().step.line, "node server.js");
     assert_eq!(fs::read_to_string(link.home.page(&find()).join("made.txt")).unwrap(), "once ");
@@ -344,9 +346,10 @@ fn a_whole_life_of_one_that_keeps_running() {
     crate::build::copy(&own, &link.home.tool("node", NODE)).unwrap();
     set(3, 7);
     link.add("Me/Board", &mut person("yes")).unwrap();
-    let error = start().err().unwrap().to_string();
-    println!("{error}");
-    assert!(error.contains("(3)") && error.contains("no luck"));
+    let error = start().err().unwrap();
+    println!("{error:#}");
+    assert_eq!(error.to_string(), "Board stopped while it was starting (3)");
+    assert!(format!("{error:#}").contains("no luck"));
     let kept = link.home.page(&find()).join("drawn/one.txt");
     assert_eq!(fs::read_to_string(kept).unwrap(), "mine");
 
