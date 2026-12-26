@@ -13,12 +13,15 @@ use crate::home::Home;
 use crate::unpack::{Unpacked, unpack};
 use crate::web;
 
+pub mod finished;
+
 const MOST_ZIP: u64 = 2_000_000_000;
 
 pub struct GitHub {
     agent: Agent,
     api: String,
     zips: String,
+    site: String,
 }
 
 // What GitHub says about a repo, before anything is downloaded.
@@ -81,18 +84,18 @@ struct Committer {
 
 impl Default for GitHub {
     fn default() -> Self {
-        Self::at("https://api.github.com", "https://codeload.github.com", true)
+        Self::at("https://api.github.com", "https://codeload.github.com", "https://github.com", true)
     }
 }
 
 impl GitHub {
     #[cfg(test)]
     pub fn pretend(address: &str) -> Self {
-        Self::at(address, address, false)
+        Self::at(address, address, address, false)
     }
 
-    fn at(api: &str, zips: &str, https_only: bool) -> Self {
-        Self { agent: web::agent(https_only), api: api.into(), zips: zips.into() }
+    fn at(api: &str, zips: &str, site: &str, https_only: bool) -> Self {
+        Self { agent: web::agent(https_only), api: api.into(), zips: zips.into(), site: site.into() }
     }
 
     pub fn find(&self, address: &Address) -> Result<Version> {
@@ -149,15 +152,15 @@ impl GitHub {
     pub fn get(&self, version: Version, home: &Home) -> Result<Got> {
         let work = home.work()?;
         let zip = work.path().join("repo.zip");
-        self.download(&format!("{}/{}/{}/zip/{}", self.zips, version.owner, version.name, version.commit), &zip)?;
+        self.download(&format!("{}/{}/{}/zip/{}", self.zips, version.owner, version.name, version.commit), &zip, MOST_ZIP)?;
         let files = work.path().join("files");
         std::fs::create_dir(&files)?;
         let unpacked = unpack(&zip, &files)?;
         Ok(Got { version, unpacked, work })
     }
 
-    fn download(&self, url: &str, to: &Path) -> Result<()> {
-        web::download(&self.agent, url, to, MOST_ZIP).map_err(|error| match error.downcast() {
+    fn download(&self, url: &str, to: &Path, most: u64) -> Result<()> {
+        web::download(&self.agent, url, to, most).map_err(|error| match error.downcast() {
             Ok(error) => explain(error),
             Err(other) => other,
         })

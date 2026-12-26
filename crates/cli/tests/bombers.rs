@@ -42,7 +42,7 @@ fn listed_and_held() {
     fs::write(page.join("index.html"), "one").unwrap();
     home.keep(&app, &page).unwrap();
     let art = serde_json::json!({
-        "id": "me-art", "name": "Art", "owner": "Me", "day": "2025-10-15", "keeps_running": false, "icon": null,
+        "id": "me-art", "name": "Art", "owner": "Me", "day": "2025-10-15", "keeps_running": false, "own_window": false, "icon": null,
     });
     assert_eq!(list(), serde_json::json!({ "apps": [art] }));
 

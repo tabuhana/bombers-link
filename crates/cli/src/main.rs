@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -14,7 +15,7 @@ use link::get::{GitHub, Got};
 use link::home::Home;
 use link::known::KnownList;
 use link::look::look;
-use link::run::{self, Program};
+use link::run::{self, Own, Program};
 use link::steps::{Link, Talk};
 use link::theme::Themes;
 
@@ -128,13 +129,17 @@ fn act(command: Command) -> Result<()> {
                     say(serde_json::json!({ "now": now }));
                 }
             };
-            if window::to_front(&app.id) {
+            let own = app.ready.is_some().then(|| home.page(&app));
+            if window::to_front(&app.id) || own.as_deref().is_some_and(window::own_to_front) {
                 now("open");
                 return Ok(());
             }
             now("starting");
-            if app.start.is_some() && !json {
+            if app.keeps_running() && !json {
                 say(format!("Starting {} in its closed box...", app.name));
+            }
+            if let Some(folder) = own {
+                return go_alone(&home, &app, &folder, move || now("open"));
             }
             let going = go(&home, &app)?;
             window::show(&going.app, move || now("open"))?;
@@ -145,7 +150,11 @@ fn act(command: Command) -> Result<()> {
         }
         Command::Hold { name } => {
             let home = Home::find()?;
-            let going = go(&home, &home.find_app(&name)?)?;
+            let app = home.find_app(&name)?;
+            if app.ready.is_some() {
+                bail!("{} opens in a window of its own", app.name);
+            }
+            let going = go(&home, &app)?;
             say(serde_json::to_string(&going.app)?);
             let (tell, hear) = mpsc::channel::<()>();
             thread::spawn(move || {
@@ -189,9 +198,7 @@ struct Going {
 fn go(home: &Home, app: &App) -> Result<Going> {
     // Two of the same program would write over each other's files.
     let open = if app.start.is_some() { home.while_alone(app, PATIENCE)? } else { home.while_open(app)? };
-    if !home.is_there(app) {
-        bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
-    }
+    is_there(home, app)?;
     let program = app.start.as_ref().map(|_| run::start(home, app)).transpose()?;
     let from = match &program {
         Some(program) => window::From::Program(program.line.clone()),
@@ -199,6 +206,30 @@ fn go(home: &Home, app: &App) -> Result<Going> {
     };
     let app = window::App { id: app.id.clone(), name: app.name.clone(), saves: home.saves(app), from };
     Ok(Going { app, program, _open: open })
+}
+
+fn is_there(home: &Home, app: &App) -> Result<()> {
+    if !home.is_there(app) {
+        bail!("{} was removed, and only what it saved is still here. Add it again to use it", app.name);
+    }
+    Ok(())
+}
+
+// A finished program: it opens its window itself, and this comes back when it has ended.
+fn go_alone(home: &Home, app: &App, folder: &Path, opened: impl Fn()) -> Result<()> {
+    let _open = home.while_alone(app, PATIENCE)?;
+    is_there(home, app)?;
+    let program: Own = run::start_own(home, app)?;
+    let mut was_seen = false;
+    while !program.has_ended(was_seen)? {
+        if !was_seen && window::has_window(folder) {
+            was_seen = true;
+            opened();
+        }
+        // Often while the person waits for it, and then only to hear that it has ended.
+        thread::sleep(Duration::from_millis(if was_seen { 500 } else { 50 }));
+    }
+    Ok(())
 }
 
 impl Going {

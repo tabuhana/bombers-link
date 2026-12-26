@@ -13,10 +13,13 @@ use resvg::{tiny_skia, usvg};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::resources;
+
 const MOST: u32 = 256;
 const MOST_WIDE: u32 = 4096;
 const MOST_BYTES: u64 = 200_000_000;
 const MOST_FILE: u64 = 5_000_000;
+const MOST_PROGRAM: u64 = 1_000_000_000;
 const MOST_TRIED: usize = 30;
 // Where the page of a program usually is, the finished one first.
 const PAGES: [&str; 10] = ["dist", "build", "out", "public", "www", "static", "client/dist", "client/build", "frontend/dist", ""];
@@ -52,6 +55,14 @@ pub fn find(app: &Path, keeps_running: bool) -> Option<Drawn> {
     let places: &[&str] = if keeps_running { &PAGES } else { &[""] };
     let app = app.canonicalize().ok()?;
     places.iter().filter_map(|place| app.join(place).canonicalize().ok()).find_map(|page| best(&page))
+}
+
+// The one a finished program carries.
+pub fn of_program(program: &Path) -> Option<Drawn> {
+    if fs::metadata(program).ok()?.len() > MOST_PROGRAM {
+        return None;
+    }
+    drawn(&picture(&resources::icon(&fs::read(program).ok()?)?)?)
 }
 
 fn best(page: &Path) -> Option<Drawn> {

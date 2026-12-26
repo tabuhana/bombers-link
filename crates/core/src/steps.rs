@@ -1,24 +1,27 @@
 // Adding, updating and removing an app, from the first step to the last. Whoever uses it shows what is said and passes
 // on what the person answers.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::address::{self, Address};
-use crate::apps::App;
-use crate::build::{Project, build};
+use crate::apps::{App, Ready};
+use crate::build::{self, Project, build};
 use crate::check::check;
 use crate::files::Files;
+use crate::findings::{self, Report};
 use crate::gather::gather;
 use crate::get::GitHub;
+use crate::get::finished::Finished;
 use crate::home::Home;
 use crate::icon::{self, Icon};
-use crate::kind::Kind;
+use crate::kind::{Kind, is_for_other_tools};
 use crate::known::KnownList;
-use crate::look::What;
+use crate::look::{Known, What, licence};
 use crate::node::NodeSite;
 use crate::recipes;
-use crate::scanner::Scan;
+use crate::scanner::{Scan, scan};
 use crate::theme::{self, Themes};
+use crate::words::size;
 
 pub trait Talk {
     fn say(&mut self, text: &str);
@@ -65,8 +68,28 @@ impl Link {
     // about this one.
     fn make(&self, address: &Address, now: Option<App>, talk: &mut dyn Talk) -> Result<()> {
         let version = self.github.find(address)?;
+        let finished = match &now {
+            Some(App { ready: Some(_), .. }) => {
+                let found = self.github.finished(&version, &address.rest)?;
+                Some(found.context("its newest release has no finished program for Windows, so nothing was changed")?)
+            }
+            // Its files are never got for this: they can be many times the size of the program.
+            None if version.folder.is_empty() && self.github.names(&version)?.is_some_and(|names| is_for_other_tools(&names)) => {
+                self.github.finished(&version, &address.rest)?
+            }
+            _ => None,
+        };
+        let version = finished.as_ref().map_or(version, |finished| finished.version.clone());
         if let Some(now) = &now {
-            if now.commit == version.commit {
+            let is_newest = match (&now.ready, &finished) {
+                // A maker can put another file in the same release.
+                (Some(ready), Some(finished)) => {
+                    ready.release == finished.release
+                        && finished.fingerprint.as_ref().is_none_or(|print| *print == ready.fingerprint)
+                }
+                _ => now.commit == version.commit,
+            };
+            if is_newest {
                 let name = if self.themes.all()?.contains(now) { &now.id } else { &now.name };
                 talk.say(&format!("{name} is already the newest version, from {}.", now.day));
                 return Ok(());
@@ -87,6 +110,9 @@ impl Link {
             bail!("{} is already there. Get its newest version with: bottle update {0}", app.name);
         }
         let _closed = self.home.while_closed(&app)?;
+        if let Some(finished) = finished {
+            return self.finish(app, finished, now.is_some(), talk);
+        }
 
         talk.say(&format!("Getting {}/{} to read its files...\n", version.owner, version.name));
         let got = self.github.get(version, &self.home)?;
@@ -96,6 +122,15 @@ impl Link {
         app.licence = look.licence.map(String::from);
         if check.is_harmful() {
             bail!("something in it is known to do harm, so nothing more was downloaded");
+        }
+        if now.is_none()
+            && got.version.folder.is_empty()
+            && !can_build(&look.what)
+            && let Some(finished) = self.github.finished(&got.version, &address.rest)?
+        {
+            talk.say("Link can't build this one, but its maker has a finished program for Windows.");
+            (app.commit, app.day) = (finished.version.commit.clone(), finished.version.day.clone());
+            return self.finish(app, finished, false, talk);
         }
         let What::Known(what) = look.what else { bail!("Link doesn't know what this is, so it can't tell what it needs") };
         let was_theme = match &now {
@@ -141,12 +176,7 @@ impl Link {
         };
         if !is(&talk.ask(question)?, "yes") {
             self.home.tidy()?;
-            talk.say(if now.is_some() {
-                "Not updated. The version you had is still there."
-            } else {
-                "Not built, and nothing of it is kept."
-            });
-            return Ok(());
+            return not_wanted(now.is_some(), talk);
         }
         talk.say(&format!("Building {}...", app.name));
         let project = Project { files: &got.files(), folder, repo: app.repo, keeps_running };
@@ -165,19 +195,50 @@ impl Link {
             self.home.keep_licence(&app, &got.files())
         });
         self.home.tidy()?;
-        if let Err(error) = kept {
-            return Err(error.context(if now.is_some() {
-                "the new version couldn't be made, and the one you had is still there"
-            } else {
-                "it couldn't be made, and nothing of it is kept"
-            }));
+        kept_or_not(kept, &app, now.is_some(), talk)
+    }
+
+    // One that its maker has already built. There is nothing in it to read, so this says less than for the others.
+    fn finish(&self, mut app: App, finished: Finished, is_update: bool, talk: &mut dyn Talk) -> Result<()> {
+        talk.say(&format!("Getting {}, {}, and scanning it...\n", finished.file, size(finished.bytes)));
+        let taken = self.github.take(finished, &self.home)?;
+        let (files, program) = (Files::open(&taken.files)?, taken.files.join(&taken.program));
+        let ends =
+            |end: &str| files.names().iter().filter(|name| name.to_lowercase().ends_with(end)).cloned().collect::<Vec<_>>();
+        let look = findings::Look {
+            scan: scan(&taken.files),
+            signer: closed::signer(&program)?,
+            programs: ends(".exe"),
+            parts: ends(".dll").len(),
+            licence: licence(&files),
+        };
+        talk.say(&Report(&taken, &look).to_string());
+        if matches!(look.scan, Scan::Found(_)) {
+            bail!("something in it is known to do harm, so it wasn't kept");
         }
-        talk.say(&if now.is_some() {
-            format!("{} is now the version from {}. What it saved is as it was.", app.name, app.day)
-        } else {
-            format!("It's ready. Open it with: bottle open {}", app.name)
+        talk.say("Nothing in it has run. This is what was found, and it can't prove that there is nothing else.\n");
+        if let Some(told) = recipes::told(app.repo) {
+            talk.say(&format!("{}\n", told.why));
+        }
+        let question =
+            "Keep it, and run it in a closed box whenever you open it? It gets no internet and none of your files. Type yes: ";
+        if !is(&talk.ask(question)?, "yes") {
+            return not_wanted(is_update, talk);
+        }
+        let drawn = icon::of_program(&program);
+        app.icon = Icon::of(drawn.as_ref());
+        app.licence = look.licence.map(String::from);
+        app.ready = Some(Ready {
+            program: taken.program.clone(),
+            release: taken.finished.release.clone(),
+            fingerprint: taken.fingerprint.clone(),
         });
-        Ok(())
+        let kept = build::files(&taken.files).and_then(|times| {
+            self.home.keep_program(&app, &taken.files, &times)?;
+            self.home.keep_icon(&app, drawn.as_ref())?;
+            self.home.keep_licence(&app, &self.home.page(&app))
+        });
+        kept_or_not(kept, &app, is_update, talk)
     }
 
     // Nothing in a theme ever runs, so there is nothing to say yes to.
@@ -260,6 +321,34 @@ impl Link {
         });
         Ok(())
     }
+}
+
+// What is built here: themes, and Node projects that have a page.
+fn can_build(what: &What) -> bool {
+    let page = |known: &Known| {
+        matches!(known.part.kind, Kind::Page | Kind::Game | Kind::Served) && matches!(known.needs.language, Some(("Node", _)))
+    };
+    matches!(what, What::Known(known) if known.part.kind == Kind::Theme || page(known))
+}
+
+fn not_wanted(is_update: bool, talk: &mut dyn Talk) -> Result<()> {
+    talk.say(match is_update {
+        true => "Not updated. The version you had is still there.",
+        false => "Not added, and nothing of it is kept.",
+    });
+    Ok(())
+}
+
+fn kept_or_not(kept: Result<()>, app: &App, is_update: bool, talk: &mut dyn Talk) -> Result<()> {
+    kept.context(match is_update {
+        true => "the new version couldn't be made, and the one you had is still there",
+        false => "it couldn't be made, and nothing of it is kept",
+    })?;
+    talk.say(&match is_update {
+        true => format!("{} is now the version from {}. What it saved is as it was.", app.name, app.day),
+        false => format!("It's ready. Open it with: bottle open {}", app.name),
+    });
+    Ok(())
 }
 
 fn is(said: &str, word: &str) -> bool {

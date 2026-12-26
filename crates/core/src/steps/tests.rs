@@ -5,6 +5,7 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -16,6 +17,9 @@ use crate::web::tests::pretend;
 static NOW: Mutex<(usize, u64)> = Mutex::new((1, 7));
 // They share the one GitHub.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+// Where that GitHub is, which it has to say of its own files.
+static SITE: Mutex<String> = Mutex::new(String::new());
 
 const NODE: &str = "16.20.2";
 const MAKES: &str = "const fs = require('fs'); fs.mkdirSync('dist'); fs.writeFileSync('dist/index.html', 'made VERSION');";
@@ -95,6 +99,31 @@ fn github(path: &str, _: &str) -> (u16, Vec<u8>) {
             }
             (200, zip.finish().unwrap().into_inner())
         }
+        // In something Link has no tools for, with a finished program. The third isn't what its maker put there.
+        "/repos/Me/Fort" => {
+            let said = r#"{"id":12,"name":"Fort","owner":{"login":"Me"},"archived":false,"default_branch":"main"}"#;
+            (200, said.into())
+        }
+        "/repos/Me/Fort/commits?per_page=1&sha=main" => github("/repos/Me/Toy/commits?per_page=1&sha=main", ""),
+        path if path == format!("/repos/Me/Fort/commits?per_page=1&sha=v{version}") => {
+            github("/repos/Me/Toy/commits?per_page=1&sha=main", "")
+        }
+        path if path == format!("/repos/Me/Fort/git/trees/{sha}?recursive=1") => {
+            (200, br#"{"truncated":false,"tree":[{"path":"CMakeLists.txt"},{"path":"tools/package.json"}]}"#.to_vec())
+        }
+        "/repos/Me/Fort/releases/latest" => {
+            let print = Sha256::digest(fort(if version == 3 { 1 } else { version }));
+            let print: String = print.iter().map(|byte| format!("{byte:02x}")).collect();
+            let site = SITE.lock().unwrap();
+            let asset = format!(
+                r#"{{"name":"fort-win64.zip","size":1,"digest":"sha256:{print}","browser_download_url":"{site}/Me/Fort/releases/download/v{version}/fort-win64.zip"}}"#
+            );
+            (
+                200,
+                format!(r#"{{"tag_name":"v{version}","published_at":"2026-02-0{version}T00:00:00Z","assets":[{asset}]}}"#).into(),
+            )
+        }
+        path if path == format!("/Me/Fort/releases/download/v{version}/fort-win64.zip") => (200, fort(version)),
         "/repos/Me/Toy/commits?per_page=1&sha=main" => {
             (200, format!(r#"[{{"sha":"{sha}","commit":{{"committer":{{"date":"2026-01-0{version}T00:00:00Z"}}}}}}]"#).into())
         }
@@ -121,14 +150,34 @@ fn github(path: &str, _: &str) -> (u16, Vec<u8>) {
     }
 }
 
+// Its program is one of Windows' own, and is never run.
+fn fort(version: usize) -> Vec<u8> {
+    let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let program = fs::read(windows.join("regedit.exe")).unwrap();
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let level = format!("level {version}");
+    let files = [
+        ("Fort.exe", &program[..]),
+        ("LICENSE.txt", b"Permission is hereby granted, free of charge"),
+        ("art/level.txt", level.as_bytes()),
+    ];
+    for (name, bytes) in files {
+        zip.start_file(format!("fort/{name}"), SimpleFileOptions::default()).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
 fn node(path: &str, _: &str) -> (u16, Vec<u8>) {
     assert_eq!(path, "/index.json");
     (200, format!(r#"[{{"version":"v{NODE}","files":["win-x64-zip"],"lts":"Gallium"}}]"#).into())
 }
 
 fn link(folder: &Path) -> Link {
+    let site = pretend(github);
+    *SITE.lock().unwrap() = site.clone();
     Link {
-        github: GitHub::pretend(&pretend(github)),
+        github: GitHub::pretend(&site),
         known: KnownList::pretend(&pretend(|_, _| (200, br#"{"results":[]}"#.to_vec()))),
         node: NodeSite::pretend(&pretend(node)),
         home: Home::at(folder),
@@ -163,6 +212,51 @@ fn draw(link: &Link) {
 
 fn drawing(link: &Link) -> String {
     fs::read_to_string(link.home.saves(&link.home.find_app("toy").unwrap()).join("drawing")).unwrap()
+}
+
+#[test]
+fn a_finished_program_from_adding_to_removing() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|left| left.into_inner());
+    let folder = tempfile::tempdir().unwrap();
+    let link = link(folder.path());
+    set(1, 7);
+    let mut person = Person { answers: vec!["no", "yes"], ..Default::default() };
+    link.add("Me/Fort", &mut person).unwrap();
+    assert!(person.heard.ends_with("Not added, and nothing of it is kept.\n"), "{}", person.heard);
+    assert!(link.home.all().unwrap().is_empty());
+    link.add("Me/Fort", &mut person).unwrap();
+    for words in ["v1 from 2026-02-01, 3 files", "GitHub wrote down", "scanner found nothing", "1 program: Fort.exe", "MIT"] {
+        assert!(person.heard.contains(words), "{words}\n{}", person.heard);
+    }
+    assert!(!person.heard.contains("safe"));
+    let app = link.home.find_app("fort").unwrap();
+    let level = || fs::read_to_string(link.home.page(&app).join("art").join("level.txt")).unwrap();
+    assert_eq!(
+        (app.ready.as_ref().unwrap().program.as_str(), app.day.as_str(), level().as_str()),
+        ("Fort.exe", "2026-02-01", "level 1")
+    );
+    let listed = link.home.listed().unwrap().remove(0);
+    assert!(listed.own_window && listed.keeps_running);
+    assert_eq!(listed.icon.unwrap().size, 256);
+
+    // It saves in the folder it was given, and also beside itself.
+    let saved = link.home.saves(&app).join("own").join("saved");
+    fs::create_dir_all(&saved).unwrap();
+    fs::write(saved.join("town"), "mine").unwrap();
+    fs::write(link.home.page(&app).join("settings.ini"), "loud").unwrap();
+    link.update("fort", &mut person).unwrap();
+    assert!(person.heard.ends_with("Fort is already the newest version, from 2026-02-01.\n"), "{}", person.heard);
+    set(2, 7);
+    person.answers = vec!["yes"];
+    link.update("fort", &mut person).unwrap();
+    set(3, 7);
+    assert!(link.update("fort", &mut person).unwrap_err().to_string().contains("isn't what its maker put there"));
+    assert_eq!(level(), "level 2");
+    assert_eq!(fs::read_to_string(saved.join("town")).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(link.home.page(&app).join("settings.ini")).unwrap(), "loud");
+    person.answers = vec!["delete"];
+    link.remove("fort", &mut person).unwrap();
+    assert!(link.home.all().unwrap().is_empty());
 }
 
 #[test]

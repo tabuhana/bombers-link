@@ -4,9 +4,10 @@ use std::fmt::{self, Display, Formatter};
 
 use crate::check::{Check, LookedUp};
 use crate::gather::Gathered;
+use crate::get::finished::Taken;
 use crate::inside::{Does, Hidden, Inside};
 use crate::scanner::Scan;
-use crate::words::{Rows, few, number, plain, seen};
+use crate::words::{Rows, few, number, plain, seen, size};
 
 fn does(does: Does) -> &'static str {
     match does {
@@ -122,6 +123,61 @@ impl Display for Check {
         rows.row("Packages", &packages(self))?;
         rows.row("Runs itself", &runs(self))?;
         inside(&mut rows, &self.inside)
+    }
+}
+
+// A finished program and what little can be told about one.
+pub struct Look {
+    pub scan: Scan,
+    // Who signed the program, when Windows trusts them.
+    pub signer: Option<String>,
+    pub programs: Vec<String>,
+    pub parts: usize,
+    pub licence: Option<&'static str>,
+}
+
+pub struct Report<'a>(pub &'a Taken, pub &'a Look);
+
+impl Display for Report<'_> {
+    fn fmt(&self, out: &mut Formatter) -> fmt::Result {
+        let Self(taken, look) = self;
+        let (finished, version) = (&taken.finished, &taken.finished.version);
+        if matches!(look.scan, Scan::Found(_)) {
+            writeln!(out, "  DON'T USE THIS ONE. Something in it is known to do harm.\n")?;
+        }
+        writeln!(out, "{} by {}", plain(&version.name), plain(&version.owner))?;
+        if let Some(about) = &version.about {
+            writeln!(out, "  {}", plain(about))?;
+        }
+        let (release, day) = (plain(&finished.release), plain(&version.day));
+        let (files, bytes) = (number(taken.unpacked.files), size(taken.unpacked.bytes));
+        writeln!(out, "  {release} from {day}, {files} files, {bytes}")?;
+        if version.archived {
+            writeln!(out, "  Its maker has stopped working on it.")?;
+        }
+        if !taken.unpacked.left_out.is_empty() {
+            writeln!(out, "  Left out, because this PC can't hold them as they are: {}", few(&taken.unpacked.left_out, 6))?;
+        }
+        let mut rows = Rows { out };
+        let what = "A finished Windows program with a window of its own. Its maker built it, and Link can't read what is in one.";
+        rows.row("What it is", &[what.into()])?;
+        let who = match (finished.fingerprint.is_some(), taken.maker_agrees) {
+            (true, true) => "GitHub and its maker wrote down",
+            (true, false) => "GitHub wrote down",
+            _ => "its maker wrote down",
+        };
+        rows.row("Fingerprint", &[format!("the same as {who}, so this is the file that was put there")])?;
+        rows.row("Virus scan", &scan(&look.scan))?;
+        let signer = match &look.signer {
+            Some(name) => format!("signed by {}", plain(name)),
+            None => "nobody that Windows knows. Only its place on GitHub says who made it".into(),
+        };
+        rows.row("Signed by", &[signer])?;
+        let parts = counted(look.parts, "part to go with it", "parts to go with it");
+        let programs = counted(look.programs.len(), "program", "programs");
+        rows.row("Brings", &[format!("{programs}: {}, and {parts}", few(&look.programs, 6))])?;
+        rows.row("In the box", &["no internet, no other PC in the house, none of your files and not what you copied".into()])?;
+        rows.row("Licence", &[look.licence.unwrap_or("it has none, so its maker hasn't said what you may do with it").into()])
     }
 }
 

@@ -20,6 +20,7 @@ pub mod needs;
 pub mod node;
 pub mod packages;
 pub mod recipes;
+pub mod resources;
 pub mod run;
 pub mod saves;
 pub mod scanner;

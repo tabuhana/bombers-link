@@ -1,6 +1,7 @@
 // What Link has to change in some projects before they work here. Always one small thing in one file, and the person is
 // told before they say yes.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 
@@ -25,6 +26,33 @@ const ALL: &[Recipe] = &[
         why: "It forgets what you draw when it closes. Link switches on its own setting that keeps it.",
     },
 ];
+
+// What some finished programs have to be told when they start, in place of a file that is changed.
+pub struct Told {
+    repo: u64,
+    // `SAVES` is where the folder for its saves goes.
+    words: &'static [&'static str],
+    pub why: &'static str,
+}
+
+const TOLD: &[Told] = &[
+    // SamG-Coder/hearth-and-levy
+    Told {
+        repo: 1502598388,
+        words: &["--data", "SAVES"],
+        why: "In the box it can't find where programs usually save. Link tells it where, with a setting of its own.",
+    },
+];
+
+pub fn told(repo: u64) -> Option<&'static Told> {
+    TOLD.iter().find(|one| one.repo == repo)
+}
+
+impl Told {
+    pub fn words(&self, saves: &Path) -> Vec<OsString> {
+        self.words.iter().map(|word| if *word == "SAVES" { saves.into() } else { word.into() }).collect()
+    }
+}
 
 pub fn of(repo: u64) -> impl Iterator<Item = &'static Recipe> {
     ALL.iter().filter(move |one| one.repo == repo)
@@ -57,5 +85,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "a: 1\nenableFileDatabase: true\n");
         assert!(recipe.follow(folder.path()).is_err());
         assert_eq!(of(7).count(), 0);
+    }
+
+    #[test]
+    fn it_is_told_where_to_save() {
+        let words = told(1502598388).unwrap().words(Path::new("C:/a b"));
+        assert_eq!(words, ["--data", "C:/a b"]);
+        assert!(told(7).is_none());
     }
 }

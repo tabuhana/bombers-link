@@ -1,6 +1,8 @@
 // A closed box for code nobody here wrote: Windows' own app container, with nothing allowed.
 // What runs in it, and everything that starts, reaches the folders it was given and Windows' own files, and no network.
 
+mod signed;
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
 use std::io::{Error, Result};
@@ -29,9 +31,10 @@ use windows_sys::Win32::Security::{
     TokenLogonSid, TokenSessionId, WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid, WinWorldSid,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
@@ -39,6 +42,8 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
     PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
+
+pub use signed::signer;
 
 const MOST_PROGRAMS: u32 = 64;
 const READ: u32 = 0x0012_00a9;
@@ -164,6 +169,18 @@ impl Running {
             }
             WAIT_TIMEOUT => Ok(None),
             _ => Err(Error::last_os_error()),
+        }
+    }
+
+    // How many programs are in the box now. The first may have ended and left another one going.
+    pub fn still_running(&self) -> Result<u32> {
+        // SAFETY: the job's handle is ours and open, and there is room for the answer.
+        unsafe {
+            let mut said: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+            let size = size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+            let job = self.job.as_raw_handle();
+            yes(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, (&raw mut said).cast(), size, null_mut()))?;
+            Ok(said.ActiveProcesses)
         }
     }
 

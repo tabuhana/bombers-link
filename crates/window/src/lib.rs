@@ -8,6 +8,7 @@
 mod file;
 mod hold;
 mod line;
+mod own;
 mod page;
 mod pane;
 mod view;
@@ -28,6 +29,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 pub use hold::Holding;
 pub use line::{Asked, Line};
+pub use own::{has_window, own_to_front};
 pub use pane::{How, News, Pane};
 use view::{Heard, View};
 

@@ -21,22 +21,27 @@ pub struct Unpacked {
 
 // `into` has to be there already. The one folder GitHub puts everything in is taken off.
 pub fn unpack(zip: &Path, into: &Path) -> Result<Unpacked> {
-    unpack_within(zip, into, MOST_FILES, MOST_BYTES)
+    unpack_within(zip, into, 1, MOST_FILES, MOST_BYTES)
 }
 
-fn unpack_within(zip: &Path, into: &Path, most_files: usize, most_bytes: u64) -> Result<Unpacked> {
+// The same with every folder as it is.
+pub fn unpack_all(zip: &Path, into: &Path) -> Result<Unpacked> {
+    unpack_within(zip, into, 0, MOST_FILES, MOST_BYTES)
+}
+
+fn unpack_within(zip: &Path, into: &Path, off: usize, most_files: usize, most_bytes: u64) -> Result<Unpacked> {
     // The long form of a path, which has no 260 letter limit.
     let into = into.canonicalize()?;
     let mut zip = ZipArchive::new(File::open(zip)?).context("the download isn't a zip that can be read")?;
     if zip.len() > most_files {
-        bail!("this repo has {} files, more than Link takes", zip.len());
+        bail!("it has {} files, more than Link takes", zip.len());
     }
     let mut done = Unpacked::default();
     let mut taken = HashSet::new();
     for at in 0..zip.len() {
         let mut entry = zip.by_index(at)?;
         let name = entry.name()?.to_string();
-        let Some(steps) = steps(&name)? else { continue };
+        let Some(steps) = steps(&name, off)? else { continue };
         let inside = steps.join("/");
         if entry.is_symlink() || !steps.iter().all(|step| fits_windows(step)) {
             done.left_out.push(inside);
@@ -60,7 +65,7 @@ fn unpack_within(zip: &Path, into: &Path, most_files: usize, most_bytes: u64) ->
         // The size a zip gives for itself can be a lie, so what comes out is counted.
         let wrote = io::copy(&mut entry.by_ref().take(room + 1), &mut file)?;
         if wrote > room {
-            bail!("this repo unpacks to more than Link takes");
+            bail!("it unpacks to more than Link takes");
         }
         done.files += 1;
         done.bytes += wrote;
@@ -68,13 +73,13 @@ fn unpack_within(zip: &Path, into: &Path, most_files: usize, most_bytes: u64) ->
     Ok(done)
 }
 
-// The steps of a name after the first folder, or nothing when that is all there is.
-fn steps(name: &str) -> Result<Option<Vec<&str>>> {
+// The steps of a name after the folders that come off, or nothing when that is all there is.
+fn steps(name: &str, off: usize) -> Result<Option<Vec<&str>>> {
     let steps: Vec<_> = name.trim_end_matches('/').split('/').collect();
     if name.starts_with('/') || name.contains(['\\', '\0']) || steps.iter().any(|step| matches!(*step, "" | "." | "..")) {
         bail!("the zip tries to write outside its folder ({name:?}), so nothing of it was used");
     }
-    Ok((steps.len() > 1).then(|| steps[1..].to_vec()))
+    Ok((steps.len() > off).then(|| steps[off..].to_vec()))
 }
 
 fn fits_windows(step: &str) -> bool {
@@ -123,7 +128,7 @@ mod tests {
         }
 
         fn within(&self, files: usize, bytes: u64) -> Result<Unpacked> {
-            unpack_within(&self.folder.path().join("a.zip"), &self.inside(), files, bytes)
+            unpack_within(&self.folder.path().join("a.zip"), &self.inside(), 1, files, bytes)
         }
 
         fn inside(&self) -> PathBuf {
@@ -137,6 +142,15 @@ mod tests {
         let done = zip.within(10, 100).unwrap();
         assert_eq!((done.files, done.bytes, done.left_out.len()), (2, 4, 0));
         assert_eq!(fs::read_to_string(zip.inside().join("src/a.js")).unwrap(), "hi");
+    }
+
+    #[test]
+    fn or_every_folder_stays() {
+        let zip = Try::new(&[("a.exe", "x"), ("art/one.png", "y")]);
+        assert_eq!(unpack_all(&zip.folder.path().join("a.zip"), &zip.inside()).unwrap().files, 2);
+        assert!(zip.inside().join("a.exe").is_file() && zip.inside().join("art/one.png").is_file());
+        let out = Try::new(&[("../bad", "x")]);
+        assert!(unpack_all(&out.folder.path().join("a.zip"), &out.inside()).is_err());
     }
 
     #[test]

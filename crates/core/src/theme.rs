@@ -23,7 +23,7 @@ const MOST_WIDE: u32 = 16_000;
 const MOST_BYTES: u64 = 600_000_000;
 
 // What Bombers comes with. A folder with one of these names would take its place.
-const COMES_WITH: [&str; 27] = [
+const COMES_WITH: [&str; 30] = [
     "happy-mask",
     "glass",
     "acrylic",
@@ -36,6 +36,7 @@ const COMES_WITH: [&str; 27] = [
     "flexoki-light",
     "gruvbox",
     "hackerman",
+    "harbour",
     "jade-horse",
     "kanagawa",
     "last-horizon",
@@ -44,8 +45,10 @@ const COMES_WITH: [&str; 27] = [
     "matte-black",
     "miasma",
     "nord",
+    "porch",
     "ristretto",
     "rose-pine",
+    "sea-wall",
     "solitude",
     "starship",
     "tokyo-night",
@@ -380,6 +383,7 @@ mod tests {
             tools: None,
             licence: Some("MIT".into()),
             start: None,
+            ready: None,
             icon: Icon::default(),
         }
     }

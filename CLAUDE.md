@@ -9,13 +9,14 @@ for the same things. It works whole without Bombers. An app opens in a plain win
 own, or in a pane of Happy Mask (`../happy-mask`). Neither needs to know how an app was made.
 
 **What works:** web projects that become a page, Node programs that have a page and keep
-running, and Omarchy themes. Python is next. This file says what is so; change it as pieces
-land.
+running, finished Windows programs from a repo's Releases, and Omarchy themes. Python is
+next. This file says what is so; change it as pieces land.
 
 ## The crates
 
 - `core` (package `link`): everything from the link to the finished app, its icon, the list,
   and running a program. `recipes.rs` has the few changes that a known project needs.
+  `get/finished.rs` gets a finished program from a release, and `resources.rs` its icon.
 - `cli` (package `bottle`): the typed command. `list --json`, `open --json` and the hidden
   `hold` are for Bombers and Happy Mask, whose sides are written against their shape.
 - `closed`: the box, an AppContainer. No network, and only the folders it is given.
@@ -34,6 +35,12 @@ check      the repo first, then the packages it uses, both before anything has r
 build      in the box, with tools from our own folder, then only what is needed is kept
 open       the page, with its saves. A program runs in the box as long as it is open
 ```
+
+A finished program skips look and build. There is little to read in one, so its check says
+what can be known: its fingerprint, Windows' scanner, who signed it, what it consists of. It
+runs in the box and opens its own window; `own_window` in `list --json` says so. In the box
+Windows doesn't tell a program where its folders are, so one that asks needs its saves named
+in `recipes.rs`.
 
 ## Rules
 

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::address::Address;
 use crate::build::{Start, Times, copy, files};
@@ -41,8 +42,21 @@ pub struct App {
     // For one that keeps running while it is open. The others are only a page.
     #[serde(default)]
     pub start: Option<Start>,
+    // For a program its maker had already built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<Ready>,
     #[serde(default, skip_serializing_if = "Icon::is_not_looked_for")]
     pub icon: Icon,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ready {
+    // The one that starts it, from the top of its folder.
+    pub program: String,
+    // What its maker calls this version, such as `v1.0.1`.
+    pub release: String,
+    // Of what was downloaded.
+    pub fingerprint: String,
 }
 
 // What another program gets to know about an app, such as Bombers for its menu.
@@ -53,6 +67,8 @@ pub struct Listed {
     pub owner: String,
     pub day: String,
     pub keeps_running: bool,
+    // It can't be in a pane, because it opens a window itself.
+    pub own_window: bool,
     pub icon: Option<Shown>,
 }
 
@@ -81,6 +97,7 @@ impl App {
             tools: Some(tools.into()),
             licence: None,
             start: None,
+            ready: None,
             icon: Icon::default(),
         }
     }
@@ -89,9 +106,19 @@ impl App {
         Address { owner: self.owner.clone(), name: self.name.clone(), rest: self.rest.clone() }
     }
 
-    // What its box is called. Windows takes no more than 64 letters.
+    // Not only a page: something of it runs while it is open.
+    pub fn keeps_running(&self) -> bool {
+        self.start.is_some() || self.ready.is_some()
+    }
+
+    // What its box is called. Windows takes no more than 64 letters, and two apps never share a box.
     pub fn box_name(&self) -> String {
-        format!("bombers-link.{}", self.id).chars().take(64).collect()
+        let name = format!("bombers-link.{}", self.id);
+        if name.len() <= 64 {
+            return name;
+        }
+        let print: String = Sha256::digest(&self.id).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        format!("{}.{print}", &name[..47])
     }
 }
 
@@ -121,7 +148,7 @@ impl Home {
     // Not when it was removed and only what it saved is still here.
     pub fn is_there(&self, app: &App) -> bool {
         let page = self.page(app);
-        if app.start.is_some() { page.join(PUT).is_file() } else { page.join("index.html").is_file() }
+        if app.keeps_running() { page.join(PUT).is_file() } else { page.join("index.html").is_file() }
     }
 
     // What an app wrote in its own folder, for when that folder is taken away.
@@ -266,7 +293,10 @@ impl Home {
             // While Link is busy with one of them it can wait for the next time.
             if let Ok(_busy) = self.while_busy() {
                 for app in apps.iter_mut().filter(|app| app.icon.is_not_looked_for()) {
-                    let drawn = icon::find(&self.page(app), app.start.is_some());
+                    let drawn = match &app.ready {
+                        Some(ready) => icon::of_program(&self.page(app).join(&ready.program)),
+                        None => icon::find(&self.page(app), app.start.is_some()),
+                    };
                     app.icon = Icon::of(drawn.as_ref());
                     self.keep_icon(app, drawn.as_ref())?;
                     self.write_down(app)?;
@@ -279,7 +309,8 @@ impl Home {
         };
         let listed = apps.into_iter().map(|app| Listed {
             icon: shown(&app),
-            keeps_running: app.start.is_some(),
+            keeps_running: app.keeps_running(),
+            own_window: app.ready.is_some(),
             id: app.id,
             name: app.name,
             owner: app.owner,
@@ -571,6 +602,15 @@ mod tests {
         assert!(home.while_open(&one).is_ok());
     }
 
+    #[test]
+    fn every_app_has_a_box_of_its_own() {
+        let named = |id: String| App { id, ..app("Me", "1") }.box_name();
+        assert_eq!(named("me-art".into()), "bombers-link.me-art");
+        let long = "a".repeat(80);
+        let (one, two) = (named(format!("{long}-one")), named(format!("{long}-two")));
+        assert!(one != two && one.len() == 64 && two.len() == 64);
+    }
+
     // One from before Link looked for pictures gets its own when somebody asks.
     #[test]
     fn what_bombers_gets_to_know() {
@@ -584,6 +624,7 @@ mod tests {
             owner: "Me".into(),
             day: "2025-10-15".into(),
             keeps_running: false,
+            own_window: false,
             icon: None,
         };
         let busy = home.while_busy().unwrap();

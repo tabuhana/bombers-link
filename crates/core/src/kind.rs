@@ -406,6 +406,17 @@ fn theme(files: &Files, folder: &str) -> Option<Part> {
 
 // A language Link can't work with yet, by the file that gives it away.
 pub fn other_language(files: &Files) -> Option<&'static str> {
+    language_of(files.names())
+}
+
+// Told from the names alone, before the repo is got: its top has nothing for Link to build, and something for tools that
+// Link doesn't have.
+pub fn is_for_other_tools(names: &[String]) -> bool {
+    let ours = ["package.json", "colors.toml", "alacritty.toml"];
+    !names.iter().any(|name| ours.contains(&name.as_str()) || PAGES.contains(&name.as_str())) && language_of(names).is_some()
+}
+
+fn language_of(names: &[String]) -> Option<&'static str> {
     let known = [
         ("go.mod", "Go"),
         ("CMakeLists.txt", "C or C++"),
@@ -420,8 +431,8 @@ pub fn other_language(files: &Files) -> Option<&'static str> {
         ("project.godot", "Godot"),
         ("deno.json", "Deno"),
     ];
-    let by_name = known.iter().find(|(name, _)| files.has(name)).map(|(_, language)| *language);
-    let ends = |end: &str| files.names().iter().any(|name| name.ends_with(end));
+    let by_name = known.iter().find(|(wanted, _)| names.iter().any(|name| name == wanted)).map(|(_, language)| *language);
+    let ends = |end: &str| names.iter().any(|name| name.ends_with(end));
     by_name
         .or_else(|| (ends(".csproj") || ends(".sln")).then_some("C#"))
         .or_else(|| ends(".py").then_some("Python, with no list of what it needs"))
@@ -583,5 +594,8 @@ mod tests {
         let (_folder, buried) = project(&[("assets/page.html", ""), ("main.lua", "")]);
         assert!(parts(&buried, "").is_empty());
         assert_eq!(other_language(&files), Some("Go"));
+        let only = |names: &[&str]| is_for_other_tools(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+        assert!(only(&["CMakeLists.txt", "tools/package.json", "docs/index.html"]));
+        assert!(!only(&["CMakeLists.txt", "package.json"]) && !only(&["Makefile", "index.html"]) && !only(&["readme.md"]));
     }
 }

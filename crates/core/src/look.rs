@@ -64,7 +64,7 @@ pub fn look(folder: &Path, within: &str) -> Result<Look> {
     Ok(Look { what, licence: licence(&files), elsewhere: elsewhere(&files), big_files_apart: big_files_apart(&files) })
 }
 
-fn licence(files: &Files) -> Option<&'static str> {
+pub fn licence(files: &Files) -> Option<&'static str> {
     let is_one = |name: &&String| {
         let name = name.to_lowercase();
         !name.contains('/') && ["license", "licence", "copying", "unlicense"].iter().any(|start| name.starts_with(start))
