@@ -128,7 +128,10 @@ fn told(own: &Path) -> Result<Vec<(OsString, OsString)>> {
     all.extend(["ProgramData", "ProgramFiles"].into_iter().filter_map(|name| Some((name.into(), env::var_os(name)?))));
     all.push(("SystemRoot".into(), system.into()));
     // NVIDIA's driver finds no place in the box for what it has prepared, and would do that again at every start.
-    all.push(("__GL_SHADER_DISK_CACHE_PATH".into(), own.join("graphics").into()));
+    // It doesn't make the folder itself, and says nothing when there is none.
+    let graphics = own.join("graphics");
+    fs::create_dir_all(&graphics)?;
+    all.push(("__GL_SHADER_DISK_CACHE_PATH".into(), graphics.into()));
     Ok(all)
 }
 

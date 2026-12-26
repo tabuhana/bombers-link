@@ -54,6 +54,7 @@ fn opens_and_saves(how: &str) {
         assert_eq!(says.next().as_deref(), Some(r#"{"now":"starting"}"#));
         assert_eq!(says.next().as_deref(), Some(r#"{"now":"open"}"#), "{:?}", opened.wait_with_output());
         assert!(home.while_closed(&app).is_err(), "it could be changed while it is open");
+        assert!(own.join("graphics").is_dir());
         fs::write(own.join("quit"), "").unwrap();
         let done = opened.wait_with_output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
